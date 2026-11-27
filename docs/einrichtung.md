@@ -73,10 +73,17 @@ lauter werden. Die Seite versucht es bestmöglich (stummes Audio + AudioContext 
 Audio-Session, Statusanzeige im Aufnahme-Dialog), zuverlässig geht es nur über einen
 **Kurzbefehl (Shortcuts-App)**:
 
-1. Kurzbefehl anlegen: Aktion **„Play/Pause"** (Medien) → danach Aktion **„URL öffnen"**
-   mit der Adresse des Koprotokoll-Servers plus `#record`,
+1. Kurzbefehl anlegen, Ziel-Apps gezielt pausieren (nur Apps mit eigenen
+   Shortcuts-Aktionen; alles andere – z. B. YouTube – läuft einfach weiter):
+   - **Musik** → Aktion „Pause“ (Apple Music)
+   - **Spotify** → Aktion „Play/Pause“ (falls in der Kurzbefehle-App unter Spotify
+     angeboten; alternativ Sprachbefehl „Hey Siri, pausiere Spotify“)
+   - **SoundCloud** bietet keine eigenen Shortcuts-Aktionen – hier bleibt nur die
+     allgemeine Medien-Aktion „Play/Pause“, die **alles** pausiert (auch YouTube),
+     oder manuelles Pausieren im Kontrollzentrum.
+2. Danach Aktion **„URL öffnen"** mit der Adresse des Koprotokoll-Servers plus `#record`,
    z. B. `http://<Mac-im-Netz>:8000/#record`.
-2. Der Kurzbefehl pausiert die laufende Wiedergabe und öffnet direkt den Aufnahme-Dialog
+3. Der Kurzbefehl pausiert die gewünschten Apps und öffnet direkt den Aufnahme-Dialog
    (`#record`-Deep-Link). Beim Stopp der Aufnahme setzt die Seite eigene pausierte
    Wiedergabe fort.
 
