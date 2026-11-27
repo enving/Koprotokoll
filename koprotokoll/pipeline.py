@@ -163,6 +163,11 @@ class Pipeline:
             self.db.update_meeting(meeting_id, meta={**current["meta"], "original_transcript_saved": True})
         else:
             speakers = meeting["speakers"]
+        # Assistent-Hook direkt nach dem fertigen Transkript (vor Korrektur/Zusammenfassung,
+        # damit die Antwort nicht auf die Zusammenfassung warten muss).
+        if isinstance(self.llm, LLM):
+            from . import jarvis
+            jarvis.maybe_run(self.db, meeting_id, self.llm, self.llm.s, self.media_dir.parent / "jarvis")
         # Ziel („an wen gerichtet“) aus den ersten gesprochenen Wörtern erkennen,
         # wenn keines per Dialog gesetzt wurde – z. B. „Kompass, …“ am Anfang.
         current = self.db.get_meeting(meeting_id)
@@ -187,9 +192,6 @@ class Pipeline:
         if current["meta"].get("summary_speakers_changed"):
             fields["meta"] = {**current["meta"], "summary_speakers_changed": False}
         self.db.update_meeting(meeting_id, **fields)
-        if isinstance(self.llm, LLM):
-            from . import jarvis
-            jarvis.maybe_run(self.db, meeting_id, self.llm, self.llm.s, self.media_dir.parent / "jarvis")
         self._emit("meeting.completed", meeting_id)
 
     def _emit(self, event: str, meeting_id: int) -> None:
