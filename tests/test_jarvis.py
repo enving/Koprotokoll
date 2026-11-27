@@ -59,6 +59,9 @@ def test_detect_trigger_varianten():
     assert jarvis.detect_trigger("jarvis was ist 2+2") == "jarvis"
     assert jarvis.detect_trigger("Giraffen sind gross") is None
     assert jarvis.detect_trigger("") is None
+    # ASR-Fehlschreibungen tolerieren (Parakeet lieferte „Javis“):
+    assert jarvis.detect_trigger("Hey Javis, klappt das?") == "Hey Javis"
+    assert jarvis.detect_trigger("Jarvis") == "Jarvis"
 
 
 def test_question_after():

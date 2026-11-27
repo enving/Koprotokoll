@@ -32,6 +32,10 @@ SYSTEM_PROMPT = (
 
 
 def trigger_regex(trigger: str) -> re.Pattern:
+    # ASR verschreibt das Triggerwort leicht („Javis“ statt „Jarvis“) — deshalb tolerant:
+    # Wortanfang j + bis zu 4 Zeichen + „vis“ + Wortende (matcht jarvis, javis, jarwis …).
+    if trigger.lower() == "jarvis":
+        return re.compile(r"\b(?:hey\s+)?j\w{0,4}vis\w*\b", re.IGNORECASE)
     return re.compile(r"\b(?:hey\s+)?" + re.escape(trigger) + r"\b", re.IGNORECASE)
 
 
