@@ -429,5 +429,10 @@ Endpunkte (alle mit API-Schlüssel): `GET /api/jarvis` (Liste), `GET /api/jarvis
 
 Rückweg aufs iPhone: `python scripts/create_iphone_play_shortcut.py --endpoint
 https://<mac>.ts.net:8444/api/jarvis/audio/latest --output Jarvis-Antwort-abspielen.shortcut`
-erzeugt einen Kurzbefehl, der die neueste Audio-Antwort lädt und abspielt (Schlüssel wird
-beim Import abgefragt, wie beim Diktat-Kurzbefehl).
+erzeugt einen Kurzbefehl, der die neueste Audio-Antwort lädt und per **Quick Look** abspielt
+(`playaudio` erscheint in aktuellen iOS-Versionen als „Unbekannte Aktion“). Schlüssel wird
+beim Import abgefragt, wie beim Diktat-Kurzbefehl. Für ein normales Gespräch ohne zweites
+Antippen: `python scripts/create_iphone_jarvis_shortcut.py --transcribe-endpoint
+https://<mac>.ts.net:8444/v1/audio/transcriptions --audio-endpoint
+https://<mac>.ts.net:8444/api/jarvis/audio/latest --wait-seconds 90` — Aufnahme, Upload,
+Wartezeit, dann automatisch die Audio-Antwort anhören.
