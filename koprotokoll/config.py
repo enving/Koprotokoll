@@ -84,7 +84,8 @@ class Settings:
     jarvis_trigger: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TRIGGER", "jarvis"))
     jarvis_context_cmd: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_CONTEXT_CMD", ""))
     jarvis_voice_id: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_VOICE_ID", ""))
-    jarvis_tts_model: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TTS_MODEL", "voxtral-small-latest"))
+    jarvis_ref_audio: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_REF_AUDIO", ""))
+    jarvis_tts_model: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TTS_MODEL", "voxtral-mini-tts-latest"))
     jarvis_timeout: float = field(default_factory=lambda: float(_env("KOPROTOKOLL_JARVIS_TIMEOUT", "120")))
 
     # Google-Integration (Kalender + Gmail) – OAuth-Client aus der Google Cloud Console.

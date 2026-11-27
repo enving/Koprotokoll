@@ -413,8 +413,11 @@ Modell `KOPROTOKOLL_JARVIS_TTS_MODEL`, default `voxtral-small-latest`) als
 
 Umgebungsvariablen: `KOPROTOKOLL_JARVIS` (0/1), `KOPROTOKOLL_JARVIS_TRIGGER`,
 `KOPROTOKOLL_JARVIS_CONTEXT_CMD` (lokales Kommando für Zusatzkontext, z. B. ein
-Wissensgraph-CLI; Ausgabe landet im Prompt), `KOPROTOKOLL_JARVIS_VOICE_ID`,
-`KOPROTOKOLL_JARVIS_TTS_MODEL`, `KOPROTOKOLL_JARVIS_TIMEOUT`.
+Wissensgraph-CLI; Ausgabe landet im Prompt), `KOPROTOKOLL_JARVIS_VOICE_ID` (gespeicherte
+geklonte Stimme), `KOPROTOKOLL_JARVIS_REF_AUDIO` (lokaler Pfad zu einem Referenz-WAV;
+Voice-Cloning on the fly, Datei wird nie committet), `KOPROTOKOLL_JARVIS_TTS_MODEL`
+(default `voxtral-mini-tts-latest`), `KOPROTOKOLL_JARVIS_TIMEOUT`. TTS braucht eins von
+beiden: `voice` oder `ref_audio`.
 
 Das Antwort-LLM ist der bereits konfigurierte Anbieter (`llm_base_url`/`llm_model`/
 `llm_api_key`) — lokal default Ollama, extern nur mit bestehender Bestätigung

@@ -67,16 +67,25 @@ def build_user_message(question: str, context: str) -> str:
     return f"Frage: {question}"
 
 
+def build_tts_body(answer: str, settings: Settings, ref_audio_b64: str | None) -> dict:
+    """TTS-Request-Body: gespeicherte Stimme (voice) oder lokales Referenz-Audio (ref_audio)."""
+    if not settings.jarvis_voice_id and not ref_audio_b64:
+        raise ValueError("weder jarvis_voice_id noch jarvis_ref_audio gesetzt")
+    body = {"model": settings.jarvis_tts_model, "input": answer, "response_format": "mp3"}
+    if settings.jarvis_voice_id:
+        body["voice"] = settings.jarvis_voice_id
+    else:
+        body["ref_audio"] = ref_audio_b64
+    return body
+
+
 def tts_speech(answer: str, settings: Settings, out_path: Path) -> Path:
-    """Antwort per TTS (audio/speech) als mp3 speichern. Nur mit konfigurierter Stimme."""
-    if not settings.jarvis_voice_id:
-        raise ValueError("jarvis_voice_id nicht gesetzt")
-    body = {
-        "model": settings.jarvis_tts_model,
-        "voice": settings.jarvis_voice_id,
-        "input": answer,
-        "response_format": "mp3",
-    }
+    """Antwort per TTS (audio/speech) als mp3 speichern. Stimme ODER lokales Referenz-Audio."""
+    ref_b64 = None
+    if not settings.jarvis_voice_id and settings.jarvis_ref_audio:
+        import base64
+        ref_b64 = base64.b64encode(Path(settings.jarvis_ref_audio).read_bytes()).decode()
+    body = build_tts_body(answer, settings, ref_b64)
     headers = {"Content-Type": "application/json", "Accept": "audio/mpeg"}
     if settings.llm_api_key and settings.llm_api_key != "local":
         headers["Authorization"] = f"Bearer {settings.llm_api_key}"
@@ -112,7 +121,7 @@ def run_meeting(db, meeting_id: int, llm: LLM, settings: Settings, out_dir: Path
         "audio": None,
         "ts": time.time(),
     }
-    if settings.jarvis_voice_id:
+    if settings.jarvis_voice_id or settings.jarvis_ref_audio:
         try:
             mp3 = out_dir / f"{meeting_id}.mp3"
             tts_speech(answer, settings, mp3)

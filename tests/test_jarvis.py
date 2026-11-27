@@ -108,6 +108,18 @@ def test_maybe_run_ausgeschaltet(tmp_path):
     assert jarvis.maybe_run(db, 1, FakeLLM(s), s, tmp_path / "jarvis") is None
 
 
+def test_build_tts_body():
+    s = make_settings(Path("/tmp"), KOPROTOKOLL_JARVIS_VOICE_ID="v123")
+    b = jarvis.build_tts_body("Hallo", s, None)
+    assert b["voice"] == "v123" and "ref_audio" not in b and b["response_format"] == "mp3"
+    s2 = make_settings(Path("/tmp"))
+    b2 = jarvis.build_tts_body("Hallo", s2, "QkFTRTY0")
+    assert b2["ref_audio"] == "QkFTRTY0" and "voice" not in b2
+    s3 = make_settings(Path("/tmp"))
+    with pytest.raises(ValueError):
+        jarvis.build_tts_body("Hallo", s3, None)
+
+
 def test_latest_job(tmp_path):
     out = tmp_path / "jarvis"
     out.mkdir()
