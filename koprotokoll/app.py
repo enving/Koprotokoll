@@ -33,6 +33,7 @@ from .calendar_source import CalendarEvent
 from .capture import HardwareRecorder
 from .config import CALDAV_PRESETS, Settings
 from .db import Database
+from .labels import LabelSetError, resolve_label_set
 from .drafts import draft_targets, open_draft, recap_eml
 from .events import EVENTS, EventBus
 from .export import export
@@ -685,6 +686,63 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             "asr": transcription_info(transcriber, default_mode),
             "diarization": diarizer is not None,
             "llm": llm.status() if isinstance(llm, LLM) else {"available": llm.available(), "model": s.llm_model, "url": s.llm_base_url},
+        }
+
+    @api.get("/api/jarvis", tags=["jarvis"])
+    def jarvis_jobs():
+        """Alle gespeicherten Assistent-Jobs (neueste zuletzt)."""
+        from . import jarvis
+        return {"enabled": s.jarvis_enabled, "jobs": jarvis.list_jobs(s.data_dir / "jarvis")}
+
+    @api.get("/api/jarvis/latest", tags=["jarvis"])
+    def jarvis_latest():
+        from . import jarvis
+        job = jarvis.latest_job(s.data_dir / "jarvis")
+        if job is None:
+            raise HTTPException(404, "Kein Assistent-Job vorhanden")
+        return job
+
+    @api.post("/api/jarvis/run/{meeting_id}", tags=["jarvis"])
+    def jarvis_run(meeting_id: int):
+        """Assistent für ein fertiges Meeting manuell auslösen."""
+        from . import jarvis
+        if not s.jarvis_enabled:
+            raise HTTPException(400, "Assistent-Hook ist deaktiviert (KOPROTOKOLL_JARVIS=0)")
+        if not isinstance(llm, LLM):
+            raise HTTPException(400, "Kein LLM konfiguriert")
+        result = jarvis.maybe_run(db, meeting_id, llm, s, s.data_dir / "jarvis")
+        if result is None:
+            raise HTTPException(400, "Hook nicht aktiv")
+        return result
+
+    @api.get("/api/jarvis/audio/latest", tags=["jarvis"])
+    def jarvis_audio_latest():
+        from . import jarvis
+        job = jarvis.latest_job(s.data_dir / "jarvis")
+        if job is None or not job.get("audio"):
+            raise HTTPException(404, "Keine Audio-Antwort vorhanden")
+        return FileResponse(s.data_dir / "jarvis" / job["audio"], media_type="audio/mpeg")
+
+    @api.get("/api/jarvis/audio/{meeting_id}", tags=["jarvis"])
+    def jarvis_audio(meeting_id: int):
+        from . import jarvis
+        job = next((j for j in jarvis.list_jobs(s.data_dir / "jarvis") if j.get("meeting_id") == meeting_id), None)
+        if job is None or not job.get("audio"):
+            raise HTTPException(404, "Keine Audio-Antwort für dieses Meeting")
+        return FileResponse(s.data_dir / "jarvis" / job["audio"], media_type="audio/mpeg")
+
+    @api.get("/api/labels", tags=["classification"])
+    def get_labels():
+        """Aktives Klassifikations-Label-Set (JSON-Quelle, Schwelle, Labels)."""
+        try:
+            ls = resolve_label_set(s.data_dir, s.labels_file)
+        except LabelSetError as e:
+            raise HTTPException(400, str(e))
+        return {
+            "source": ls.source,
+            "threshold": ls.threshold,
+            "labels": [{"name": l.name, "description": l.description, "examples": l.examples}
+                       for l in ls.labels],
         }
 
     @api.get("/api/meetings")

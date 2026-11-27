@@ -32,6 +32,7 @@ curl -H "Authorization: Bearer $KEY" -o aufnahme.wav "http://localhost:8000/api/
 | Bots | `POST/GET /api/bots`, `GET/DELETE /api/bots/{id}` |
 | Webhooks | `GET/POST /api/webhooks`, `DELETE /api/webhooks/{id}`, `POST /api/webhooks/{id}/test` |
 | Transkription (OpenAI-kompatibel) | `POST /v1/audio/transcriptions` |
+| Assistent-Hook („Jarvis“) | `GET /api/jarvis`, `GET /api/jarvis/latest`, `POST /api/jarvis/run/{id}`, `GET /api/jarvis/audio/latest`, `GET /api/jarvis/audio/{id}` |
 | Schlüssel | `GET/POST /api/keys`, `DELETE /api/keys/{id}`, `GET /api/tokens` (Schlüssel prüfen) |
 | Google | `GET/DELETE /api/integrations/google`, `PUT …/client`, `GET …/connect`, `PATCH …/settings`, `POST …/sync` |
 | Kalender-Quellen | `GET/POST /api/calendars`, `GET /api/calendars/presets`, `PATCH/DELETE /api/calendars/{id}`, `GET/POST /api/calendars/{id}/test`, `POST /api/calendars/sync` |
@@ -40,6 +41,11 @@ curl -H "Authorization: Bearer $KEY" -o aufnahme.wav "http://localhost:8000/api/
 `progress`, `error` und zusätzlich `preview` – die ersten gesprochenen Wörter des Transkripts
 (max. 10 Wörter, leer solange die Aufnahme noch verarbeitet wird), die die Oberfläche in der
 Meeting-Liste anzeigt.
+
+`GET /api/labels` liefert das aktive Klassifikations-Label-Set: `source` (Dateipfad oder
+`standard`), `threshold` und `labels` (je `name`, `description`, `examples`). Ein
+ungültiges Label-Set liefert `400` mit deutscher Fehlermeldung. Schema und Anleitung:
+docs/einrichtung.md („Eigene Klassifikation“).
 
 ## Diktieren: `/v1/audio/transcriptions` (OpenAI-kompatibel)
 
@@ -394,3 +400,31 @@ AirDrop auf den Mac und lädt sie dort per API hoch
 oder importiert sie in der Koprotokoll-Oberfläche. Ein automatisches Senden an den
 Mac ist auf diesem Weg nicht möglich, weil Kurzbefehle nicht auf die
 Sprachmemos-Mediathek zugreifen dürfen.
+
+### Assistent-Hook: Triggerwort im Transkript → Antwort → Audio
+
+Optional und **ausgeschaltet per Default** (`KOPROTOKOLL_JARVIS=0`): Sobald ein fertiges
+Transkript ein Triggerwort enthält (default `jarvis`, auch `hey jarvis`), wird die Frage
+nach dem Triggerwort an das konfigurierte Sprachmodell geschickt und das Ergebnis unter
+`data/jarvis/<meeting_id>.json` abgelegt (plus `meta.jarvis` am Meeting). Mit
+`KOPROTOKOLL_JARVIS_VOICE_ID` wird die Antwort zusätzlich per TTS (`/audio/speech`,
+Modell `KOPROTOKOLL_JARVIS_TTS_MODEL`, default `voxtral-small-latest`) als
+`data/jarvis/<meeting_id>.mp3` gerendert.
+
+Umgebungsvariablen: `KOPROTOKOLL_JARVIS` (0/1), `KOPROTOKOLL_JARVIS_TRIGGER`,
+`KOPROTOKOLL_JARVIS_CONTEXT_CMD` (lokales Kommando für Zusatzkontext, z. B. ein
+Wissensgraph-CLI; Ausgabe landet im Prompt), `KOPROTOKOLL_JARVIS_VOICE_ID`,
+`KOPROTOKOLL_JARVIS_TTS_MODEL`, `KOPROTOKOLL_JARVIS_TIMEOUT`.
+
+Das Antwort-LLM ist der bereits konfigurierte Anbieter (`llm_base_url`/`llm_model`/
+`llm_api_key`) — lokal default Ollama, extern nur mit bestehender Bestätigung
+(`llm_external_confirmed`). Nichts setzt eine Cloud voraus.
+
+Endpunkte (alle mit API-Schlüssel): `GET /api/jarvis` (Liste), `GET /api/jarvis/latest`
+(neuester Job), `POST /api/jarvis/run/{meeting_id}` (manuell auslösen),
+`GET /api/jarvis/audio/latest` und `GET /api/jarvis/audio/{meeting_id}` (mp3).
+
+Rückweg aufs iPhone: `python scripts/create_iphone_play_shortcut.py --endpoint
+https://<mac>.ts.net:8444/api/jarvis/audio/latest --output Jarvis-Antwort-abspielen.shortcut`
+erzeugt einen Kurzbefehl, der die neueste Audio-Antwort lädt und abspielt (Schlüssel wird
+beim Import abgefragt, wie beim Diktat-Kurzbefehl).

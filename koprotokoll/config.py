@@ -70,12 +70,22 @@ class Settings:
     # nur im Modus „Automatisch“ (keine explizite Sprecherzahl vorgegeben).
     dominant_speaker_share: float = field(default_factory=lambda: float(_env("KOPROTOKOLL_DOMINANT_SPEAKER_SHARE", "0.8")))
 
+    # Klassifikation: eigenes Label-Set als JSON (sonst <Datenordner>/labels.json, sonst Standard).
+    labels_file: str | None = field(default_factory=lambda: os.environ.get("KOPROTOKOLL_LABELS_FILE") or None)
+
     # Lokales LLM über eine OpenAI-kompatible API (Ollama, llama.cpp-Server, LM Studio …).
     llm_base_url: str = field(default_factory=lambda: _env("KOPROTOKOLL_LLM_URL", "http://localhost:11434/v1"))
     llm_model: str = field(default_factory=lambda: _env("KOPROTOKOLL_LLM_MODEL", "qwen2.5:7b-instruct"))
     llm_api_key: str = field(default_factory=lambda: _env("KOPROTOKOLL_LLM_API_KEY", "local"))
     llm_enabled: bool = field(default_factory=lambda: _env("KOPROTOKOLL_LLM", "1") != "0")
     llm_timeout: float = field(default_factory=lambda: float(_env("KOPROTOKOLL_LLM_TIMEOUT", "300")))
+    # Optionaler Assistent-Hook (jarvis): aus per Default, damit nichts eine Cloud voraussetzt.
+    jarvis_enabled: bool = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS", "0") != "0")
+    jarvis_trigger: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TRIGGER", "jarvis"))
+    jarvis_context_cmd: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_CONTEXT_CMD", ""))
+    jarvis_voice_id: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_VOICE_ID", ""))
+    jarvis_tts_model: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TTS_MODEL", "voxtral-small-latest"))
+    jarvis_timeout: float = field(default_factory=lambda: float(_env("KOPROTOKOLL_JARVIS_TIMEOUT", "120")))
 
     # Google-Integration (Kalender + Gmail) – OAuth-Client aus der Google Cloud Console.
     google_client_id: str = field(default_factory=lambda: _env("KOPROTOKOLL_GOOGLE_CLIENT_ID", ""))

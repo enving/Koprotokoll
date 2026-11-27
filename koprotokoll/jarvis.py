@@ -1,0 +1,159 @@
+"""Optionaler Assistent-Hook („Jarvis“): Triggerwort im Transkript erkennen, Frage an das
+konfigurierte LLM (Standard: lokal) beantworten, optional per TTS vorlesen.
+
+Aus per Default (KOPROTOKOLL_JARVIS=0): kein Feature setzt eine Cloud voraus. Antwort-LLM ist
+der bereits konfigurierte Anbieter (llm_base_url/llm_model/llm_api_key, lokal default Ollama);
+externe Anbieter brauchen wie überall die bestehende Bestätigung (llm_external_confirmed).
+Optionaler Zusatzkontext kommt aus einem lokalen Kommando (jarvis_context_cmd, z. B. ein
+Wissensgraph-CLI), das nur lokal konfiguriert wird. TTS nur mit jarvis_voice_id.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import shlex
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+
+from .config import Settings
+from .summarize import LLM, NoRedirect
+
+log = logging.getLogger(__name__)
+
+SYSTEM_PROMPT = (
+    "Du bist ein persönlicher Sprachassistent. Antworte kurz, direkt und auf Deutsch. "
+    "Wenn der Kontext aus einem Wissensgraph stammt, nutze ihn, zitiere aber keine internen "
+    "Pfade. Wenn du etwas nicht weißt, sag es ehrlich."
+)
+
+
+def trigger_regex(trigger: str) -> re.Pattern:
+    return re.compile(r"\b(?:hey\s+)?" + re.escape(trigger) + r"\b", re.IGNORECASE)
+
+
+def detect_trigger(text: str, trigger: str = "jarvis") -> str | None:
+    """Erkanntes Triggerwort (inkl. optionalem „hey“) oder None."""
+    m = trigger_regex(trigger).search(text)
+    return m.group(0) if m else None
+
+
+def question_after(text: str, trigger: str = "jarvis") -> str:
+    """Frage: alles nach dem Triggerwort, ohne führende Satzzeichen."""
+    m = trigger_regex(trigger).search(text)
+    rest = text[m.end():] if m else text
+    return rest.lstrip(" ,:;.!?").strip()
+
+
+def build_context(cmd: str, timeout: float) -> str:
+    """Optionalen lokalen Kontext über ein Kommando holen (z. B. Wissensgraph-CLI)."""
+    if not cmd:
+        return ""
+    try:
+        out = subprocess.run(shlex.split(cmd), capture_output=True, text=True,
+                             timeout=max(1.0, timeout), check=False)
+        return out.stdout.strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        log.warning("jarvis: Kontext-Kommando fehlgeschlagen: %s", e)
+        return ""
+
+
+def build_user_message(question: str, context: str) -> str:
+    if context:
+        return f"Kontext (lokaler Wissensstand):\n{context}\n\nFrage: {question}"
+    return f"Frage: {question}"
+
+
+def tts_speech(answer: str, settings: Settings, out_path: Path) -> Path:
+    """Antwort per TTS (audio/speech) als mp3 speichern. Nur mit konfigurierter Stimme."""
+    if not settings.jarvis_voice_id:
+        raise ValueError("jarvis_voice_id nicht gesetzt")
+    body = {
+        "model": settings.jarvis_tts_model,
+        "voice": settings.jarvis_voice_id,
+        "input": answer,
+        "response_format": "mp3",
+    }
+    headers = {"Content-Type": "application/json", "Accept": "audio/mpeg"}
+    if settings.llm_api_key and settings.llm_api_key != "local":
+        headers["Authorization"] = f"Bearer {settings.llm_api_key}"
+    req = urllib.request.Request(
+        settings.llm_base_url.rstrip("/") + "/audio/speech",
+        data=json.dumps(body).encode(), headers=headers, method="POST",
+    )
+    with urllib.request.build_opener(NoRedirect).open(req, timeout=settings.jarvis_timeout) as r:
+        out_path.write_bytes(r.read())
+    return out_path
+
+
+def meeting_text(db, meeting_id: int) -> str:
+    return " ".join(s.get("text", "") for s in db.get_segments(meeting_id)).strip()
+
+
+def run_meeting(db, meeting_id: int, llm: LLM, settings: Settings, out_dir: Path) -> dict:
+    """Trigger prüfen, Frage beantworten, optional TTS; Ergebnis in out_dir + Meeting-Meta."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    text = meeting_text(db, meeting_id)
+    hit = detect_trigger(text, settings.jarvis_trigger)
+    if not hit:
+        return {"meeting_id": meeting_id, "status": "no_trigger"}
+    question = question_after(text, settings.jarvis_trigger)
+    context = build_context(settings.jarvis_context_cmd, settings.jarvis_timeout)
+    answer = llm.chat(SYSTEM_PROMPT, build_user_message(question, context))
+    result = {
+        "meeting_id": meeting_id,
+        "status": "ok",
+        "trigger": hit,
+        "question": question,
+        "answer": answer,
+        "audio": None,
+        "ts": time.time(),
+    }
+    if settings.jarvis_voice_id:
+        try:
+            mp3 = out_dir / f"{meeting_id}.mp3"
+            tts_speech(answer, settings, mp3)
+            result["audio"] = mp3.name
+        except Exception as e:  # noqa: BLE001 – Antwort bleibt auch ohne Audio nutzbar
+            log.warning("jarvis: TTS fehlgeschlagen: %s", e)
+            result["status"] = "ok_no_audio"
+            result["tts_error"] = str(e)[:300]
+    (out_dir / f"{meeting_id}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
+    meeting = db.get_meeting(meeting_id)
+    if meeting is not None:
+        db.update_meeting(meeting_id, meta={**meeting["meta"], "jarvis": result})
+    return result
+
+
+def maybe_run(db, meeting_id: int, llm: LLM | None, settings: Settings, out_dir: Path) -> dict | None:
+    """Hook nach der Transkription: nur aktiv, wenn KOPROTOKOLL_JARVIS=1 und ein LLM steht."""
+    if not settings.jarvis_enabled or llm is None:
+        return None
+    try:
+        return run_meeting(db, meeting_id, llm, settings, out_dir)
+    except Exception as e:  # noqa: BLE001 – Pipeline darf nicht sterben
+        log.warning("jarvis: Lauf fehlgeschlagen: %s", e)
+        meeting = db.get_meeting(meeting_id)
+        result = {"meeting_id": meeting_id, "status": "error", "error": str(e)[:300], "ts": time.time()}
+        if meeting is not None:
+            db.update_meeting(meeting_id, meta={**meeting["meta"], "jarvis": result})
+        return result
+
+
+def list_jobs(out_dir: Path) -> list[dict]:
+    jobs = []
+    if out_dir.is_dir():
+        for p in sorted(out_dir.glob("*.json"), key=lambda p: p.stat().st_mtime):
+            try:
+                jobs.append(json.loads(p.read_text()))
+            except (OSError, ValueError):
+                continue
+    return jobs
+
+
+def latest_job(out_dir: Path) -> dict | None:
+    jobs = list_jobs(out_dir)
+    return jobs[-1] if jobs else None

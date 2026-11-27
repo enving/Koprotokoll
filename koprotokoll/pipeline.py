@@ -187,6 +187,9 @@ class Pipeline:
         if current["meta"].get("summary_speakers_changed"):
             fields["meta"] = {**current["meta"], "summary_speakers_changed": False}
         self.db.update_meeting(meeting_id, **fields)
+        if isinstance(self.llm, LLM):
+            from . import jarvis
+            jarvis.maybe_run(self.db, meeting_id, self.llm, self.llm.s, self.media_dir.parent / "jarvis")
         self._emit("meeting.completed", meeting_id)
 
     def _emit(self, event: str, meeting_id: int) -> None:
