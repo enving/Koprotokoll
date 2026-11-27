@@ -895,13 +895,12 @@ const rec = { recorder: null, streams: [], chunks: [], start: 0, timer: null, ct
 // Auf dem Mac wird nichts angefasst – dort laufen die Audioquellen für Koprotokoll.
 const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent)
   || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
-let duckEl = null;
+let duckCtx = null, duckOsc = null, duckEl = null;
 const duckedMedia = [];
 
-// 44 Bytes stummes WAV – als loopendes Audio mit Lautstärke 0 übernimmt der
-// Seitenkontext auf iOS die Audio-Session und pausiert externe Wiedergabe.
+// Stummes WAV (0,25 s) – als loopendes Audio mit Lautstärke 0.
 function silentWavDataUri() {
-  const sr = 8000, len = 8;
+  const sr = 8000, len = sr / 4;
   const data = new Uint8Array(44 + len);
   const dv = new DataView(data.buffer);
   const wstr = (off, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i)); };
@@ -914,22 +913,43 @@ function silentWavDataUri() {
   return `data:audio/wav;base64,${btoa(bin)}`;
 }
 
-async function duckOtherAudio() {
+// Zwei Hebel, damit externe Wiedergabe (Musik-App) auf iOS nicht durch die Aufnahme
+// schallt: (1) aktiver AudioContext mit stummem Oszillator – hält die Audio-Session
+// und unterbricht fremde Wiedergabe; (2) stummes Loop-Audio als Reserve.
+// Beides synchron im Klick-Gestus starten, damit iOS die Aktivierung akzeptiert.
+function duckOtherAudio() {
   if (!isIOS) return;
   document.querySelectorAll("audio, video").forEach((el) => {
     if (!el.paused && !el.ended) { el.pause(); duckedMedia.push(el); }
   });
   try {
-    duckEl = new Audio(silentWavDataUri());
-    duckEl.loop = true;
-    duckEl.volume = 0;
-    duckEl.setAttribute("playsinline", "");
-    await duckEl.play();
+    if (duckCtx && duckCtx.state === "closed") duckCtx = null;
+    duckCtx = duckCtx || new AudioContext();
+    duckCtx.resume().catch(() => { /* erst bei Interaktion erlaubt */ });
+    if (!duckOsc) {
+      duckOsc = duckCtx.createOscillator();
+      const gain = duckCtx.createGain();
+      gain.gain.value = 0;
+      duckOsc.connect(gain);
+      gain.connect(duckCtx.destination);
+      duckOsc.start();
+    }
+  } catch { duckCtx = null; duckOsc = null; }
+  try {
+    if (!duckEl) {
+      duckEl = new Audio(silentWavDataUri());
+      duckEl.loop = true;
+      duckEl.volume = 0;
+      duckEl.setAttribute("playsinline", "");
+    }
+    duckEl.play().catch(() => { /* Autoplay-Policy */ });
   } catch { duckEl = null; }
 }
 
 function unduckOtherAudio() {
   if (duckEl) { duckEl.pause(); duckEl.removeAttribute("src"); duckEl = null; }
+  if (duckOsc) { try { duckOsc.stop(); } catch { /* bereits gestoppt */ } duckOsc = null; }
+  if (duckCtx) duckCtx.suspend().catch(() => { /* ignore */ });
   while (duckedMedia.length) duckedMedia.pop().play().catch(() => { /* Wiedergabe nicht erlaubt */ });
 }
 
@@ -1093,7 +1113,7 @@ async function startRecording() {
   rec.autoStopped = false;
   $("#rec-silence-status").textContent = "Stoppt nach 5 Minuten ohne erkannte Sprache und wertet die Aufnahme aus.";
   // Nur iPhone: externe Wiedergabe (Musik) für die Dauer der Aufnahme ducken.
-  await duckOtherAudio();
+  duckOtherAudio();
   if ($("#rec-method").value === "hardware") {
     const device = $("#rec-device").value;
     if (!device) throw new Error("Bitte einen Audioeingang auswählen.");
@@ -1111,7 +1131,8 @@ async function startRecording() {
   }
   const mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
   rec.streams = [mic];
-  rec.ctx = new AudioContext({ sampleRate: 48000 });
+  // Auf iOS den Ducking-Context wiederverwenden statt einen zweiten AudioContext zu öffnen.
+  rec.ctx = (isIOS && duckCtx && duckCtx.state !== "closed") ? duckCtx : new AudioContext({ sampleRate: 48000 });
   const dest = rec.ctx.createMediaStreamDestination();
   const analyser = rec.ctx.createAnalyser();
   analyser.fftSize = 32768;
@@ -1162,7 +1183,8 @@ function cleanupRecording() {
   clearTimeout(rec.raf);
   cancelAnimationFrame(rec.raf);
   rec.streams.forEach((s) => s.getTracks().forEach((t) => t.stop()));
-  rec.ctx?.close();
+  if (rec.ctx && rec.ctx !== duckCtx) rec.ctx.close();
+  rec.ctx = null;
   rec.recorder = null;
   rec.hardware = false;
   rec.external = false;
