@@ -65,6 +65,23 @@ Fristen bleiben zunächst im gesprochenen Wortlaut. Bei „wir“ oder einer Fra
 bereits erledigte Aufgaben werden gefiltert. Die Regeln ersetzen keine inhaltliche
 Prüfung; insbesondere verschachtelte Aussagen und indirekte Zusagen können fehlen.
 
+## Aufnahme auf dem iPhone (Musik automatisch pausieren)
+
+Eine Webseite kann auf dem iPhone **keine andere App pausieren** (z. B. SoundCloud) –
+während der Aufnahme kann fremde Musik deshalb weiterlaufen und über den Lautsprecher
+lauter werden. Die Seite versucht es bestmöglich (stummes Audio + AudioContext hält die
+Audio-Session, Statusanzeige im Aufnahme-Dialog), zuverlässig geht es nur über einen
+**Kurzbefehl (Shortcuts-App)**:
+
+1. Kurzbefehl anlegen: Aktion **„Play/Pause"** (Medien) → danach Aktion **„URL öffnen"**
+   mit der Adresse des Koprotokoll-Servers plus `#record`,
+   z. B. `http://<Mac-im-Netz>:8000/#record`.
+2. Der Kurzbefehl pausiert die laufende Wiedergabe und öffnet direkt den Aufnahme-Dialog
+   (`#record`-Deep-Link). Beim Stopp der Aufnahme setzt die Seite eigene pausierte
+   Wiedergabe fort.
+
+Auf dem Mac wird nichts pausiert – dort laufen die Audioquellen für Koprotokoll lokal.
+
 ## Meeting-Bot (Teilnehmer wie bei Fireflies)
 
 Der Bot startet einen eigenen Chromium, öffnet den Meeting-Link, setzt seinen Namen,

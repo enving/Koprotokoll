@@ -953,6 +953,19 @@ function unduckOtherAudio() {
   while (duckedMedia.length) duckedMedia.pop().play().catch(() => { /* Wiedergabe nicht erlaubt */ });
 }
 
+// Rückmeldung im Aufnahme-Dialog, ob das Ducking gegriffen hat (nur iOS relevant).
+function updateDuckStatus() {
+  const el = $("#rec-duck-status");
+  if (!el) return;
+  if (!isIOS) { el.hidden = true; return; }
+  el.hidden = false;
+  const ok = (duckEl && !duckEl.paused) || (duckCtx && duckCtx.state === "running");
+  el.textContent = ok
+    ? "Musik-Pause aktiv – externe Wiedergabe wird während der Aufnahme unterdrückt."
+    : "Musik-Pause nicht aktiv – falls etwas läuft (z. B. SoundCloud), bitte kurz pausieren.";
+  el.classList.toggle("muted", ok);
+}
+
 function watchBrowserSpeech(analyser) {
   const session = ++rec.speechSession;
   let lastSpeech = performance.now(), lastCheck = lastSpeech;
@@ -1127,6 +1140,7 @@ async function startRecording() {
       target: $("#rec-target").value.trim(),
     }));
     startCaptureView(state, false);
+    updateDuckStatus();
     return;
   }
   const mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
@@ -1149,6 +1163,10 @@ async function startRecording() {
   rec.recorder = new MediaRecorder(dest.stream, { mimeType: MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "" });
   rec.recorder.ondataavailable = (ev) => ev.data.size && rec.chunks.push(ev.data);
   rec.recorder.start(1000);
+  // Nach getUserMedia erneut ducken – der Session-Wechsel kann externe Wiedergabe
+  // wieder aufgenommen haben.
+  duckOtherAudio();
+  updateDuckStatus();
   watchBrowserSpeech(analyser);
   $("#rec-language").disabled = true;
   rec.start = Date.now();
@@ -1177,6 +1195,7 @@ function drawLevel(analyser) {
 
 function cleanupRecording() {
   unduckOtherAudio();
+  $("#rec-duck-status").hidden = true;
   clearTimeout(rec.speechTimer);
   rec.speechSession++;
   clearInterval(rec.timer);
@@ -1201,7 +1220,8 @@ function cleanupRecording() {
   $("#rec-time").textContent = "00:00";
 }
 
-$("#btn-record").addEventListener("click", async () => {
+// Aufnahme-Dialog öffnen – per Klick und per Deep-Link #record (z. B. iPhone-Kurzbefehl).
+async function openRecordDialog() {
   $("#rec-language").value = preferredLanguage();
   $("#rec-speakers").value = preferredSpeakers();
   $("#rec-duck-note").hidden = !isIOS;
@@ -1209,7 +1229,9 @@ $("#btn-record").addEventListener("click", async () => {
   $("#dlg-record").showModal();
   if (rec.lastStatus) applyCaptureStatus(rec.lastStatus);
   await loadCaptureDevices();
-});
+}
+
+$("#btn-record").addEventListener("click", () => openRecordDialog());
 $("#rec-start").addEventListener("click", () => startRecording().catch((err) => {
   cleanupRecording();
   alert(`Aufnahme nicht möglich: ${err.message}`);
@@ -1693,6 +1715,9 @@ async function route() {
     await openMeeting(+m[1], { seekTo: timestamp !== null && Number.isFinite(timestamp) && timestamp >= 0 ? timestamp : null }).catch(() => showView("empty"));
   }
   else if (hash.startsWith("#integrations")) await openIntegrations();
+  // Deep-Link #record: Aufnahme-Dialog direkt öffnen (iPhone-Kurzbefehl: erst Musik
+  // pausieren, dann diese URL öffnen).
+  else if (hash.startsWith("#record")) { showView("empty"); await loadMeetings(); await openRecordDialog(); }
   // Zurück in der Listenansicht (z. B. „Zurück" vom Handy): Liste frischen Stand laden.
   else { showView("empty"); await loadMeetings(); await renderUpcoming(); }
 }
