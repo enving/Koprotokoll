@@ -118,6 +118,14 @@ Sprechererkennung die Redeanteile: Hält eine Stimme mindestens `KOPROTOKOLL_DOM
 Aufteilung zurück. Wird nur eine Stimme erkannt, heißt sie direkt „Ich“. Bei explizit
 vorgegebener Sprecherzahl (> 1) greift die Klassifikation nicht.
 
+### Ziel einer Aufnahme („an wen gerichtet?“)
+
+Beim Aufnehmen/Hochladen kann ein **Ziel** angegeben werden (z. B. `Kompass`) – oder es
+wird am Anfang der Aufnahme angesagt („Kompass, …“). Die Erkennung läuft über die ersten
+20 Sekunden des Transkripts und landet als `meta.target` am Meeting (in der Liste als Chip
+sichtbar). Eigene Ziele: `targets.json` im Datenordner als JSON-Liste von Texten
+(Standard: `["Kompass"]`), siehe `docs/api.md`.
+
 ### Sprechernamen aus Google Meet
 
 Der Meet-Adapter liest alle 500 ms sichtbare Sprechindikatoren und Namen aus der

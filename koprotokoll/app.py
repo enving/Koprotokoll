@@ -102,6 +102,7 @@ class CaptureStart(BaseModel):
     channels: int = 2
     sample_rate: int = 48_000
     language: str | None = None
+    target: str = ""
 
 
 class RetranscribeIn(BaseModel):
@@ -693,6 +694,7 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         for m in db.list_meetings():
             row = {k: m[k] for k in ("id", "title", "created_at", "duration", "status", "progress", "error")}
             row["preview"] = previews.get(m["id"], "")
+            row["target"] = (m.get("meta") or {}).get("target")
             out.append(row)
         return out
 
@@ -743,6 +745,7 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             state["title"] = body.title.strip()
             state["num_speakers"] = body.num_speakers
             state["asr_language"] = mode
+            state["target"] = body.target.strip()
             app.state.capture_request = state
             app.state.last_capture = {}
             app.state.capture_warning = None
@@ -771,10 +774,12 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         request = getattr(app.state, "capture_request", {})
         title = request.get("title") or f"Hardwareaufnahme {time.strftime('%Y-%m-%d %H:%M')}"
         speakers = request.get("num_speakers")
+        target = (request.get("target") or "").strip() or None
         meeting_id = db.create_meeting(title, path.stem, speakers,
                                        meta={"source": "hardware", "device": device,
                                              **({"stop_reason": reason} if reason else {}),
-                                             "asr_language": request.get("asr_language", default_mode)})
+                                             "asr_language": request.get("asr_language", default_mode),
+                                             **({"target": target, "target_source": "manual"} if target else {})})
         original = s.media_dir / f"{meeting_id}.original.wav"
         shutil.move(str(path), original)
         db.update_meeting(meeting_id, audio_path=str(original), duration=round(duration, 2))
@@ -785,7 +790,8 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
 
     @api.post("/api/meetings", status_code=201)
     def upload(file: UploadFile = File(...), title: str = Form(""), num_speakers: int | None = Form(None),
-               language: str | None = Form(None), stop_reason: str | None = Form(None)):
+               language: str | None = Form(None), stop_reason: str | None = Form(None),
+               target: str | None = Form(None)):
         name = Path(file.filename or "aufnahme.webm").name
         ext = Path(name).suffix.lower()
         if ext not in ALLOWED_EXT:
@@ -797,9 +803,11 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             select_transcriber(mode)
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
+        target = (target or "").strip() or None
         meeting_id = db.create_meeting(title.strip() or Path(name).stem, Path(name).stem,
                                        num_speakers if num_speakers and num_speakers > 0 else None,
-                                       meta={"asr_language": mode, **({"stop_reason": stop_reason} if stop_reason else {})})
+                                       meta={"asr_language": mode, **({"stop_reason": stop_reason} if stop_reason else {}),
+                                             **({"target": target, "target_source": "manual"} if target else {})})
         dst = s.media_dir / f"{meeting_id}{ext}"
         with dst.open("wb") as out:
             shutil.copyfileobj(file.file, out)

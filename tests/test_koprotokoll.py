@@ -315,3 +315,30 @@ def test_llm_summary_and_ask_via_openai_compatible_api(tmp_path):
         assert ask("Wann startet der Pilot?", segs, {}, llm, [])["answer"].startswith("Der Pilot")
     finally:
         server.shutdown()
+
+
+# --------------------------------------------------------------------------- Ziel-Erkennung
+def test_detect_target_aus_ersten_worten():
+    from koprotokoll.targets import detect_target
+    segs = [{"start": 0.0, "text": "Kompass, ich brauche eine Übersicht über die offenen Aufgaben."},
+            {"start": 5.0, "text": "Alles klar, ich schreibe mit."}]
+    assert detect_target(segs, ["Kompass"]) == "Kompass"
+    # Kleinschreibung und Doppelpunkt am Anfang zählen auch
+    assert detect_target([{"start": 0.0, "text": "kompass: bitte mitschreiben"}], ["Kompass"]) == "Kompass"
+    # erst nach dem Erkennungsfenster (> 20 s) wird es nicht als Ziel gewertet
+    assert detect_target([{"start": 0.0, "text": "Hallo zusammen."},
+                          {"start": 60.0, "text": "Zum Kompass: …"}], ["Kompass"]) is None
+    # Wortbestandteil („Kompasses“) ist kein Ziel
+    assert detect_target([{"start": 0.0, "text": "Der Kompasses zeigt nach Norden."}], ["Kompass"]) is None
+    assert detect_target([], ["Kompass"]) is None
+    assert detect_target(segs, []) is None
+
+
+def test_load_targets(tmp_path):
+    from koprotokoll.targets import TargetsError, load_targets
+    assert load_targets(tmp_path) == ["Kompass"]
+    (tmp_path / "targets.json").write_text('["Kompass", "Kanal"]', encoding="utf-8")
+    assert load_targets(tmp_path) == ["Kompass", "Kanal"]
+    (tmp_path / "targets.json").write_text('{"labels": []}', encoding="utf-8")
+    with pytest.raises(TargetsError):
+        load_targets(tmp_path)

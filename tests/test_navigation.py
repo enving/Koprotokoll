@@ -176,7 +176,7 @@ def test_listenauswahl_ueber_ganze_zeile(tmp_path, width):
 
 @pytest.mark.parametrize("width", [1280, 390])
 def test_list_preview_dedup_date_column_filter_sort(tmp_path, width):
-    """Vorschau entfällt, wenn der Titel sie nur wiederholt; Datumsspalte nur mobil (TT.MM.);
+    """Vorschau entfällt, wenn der Titel sie nur wiederholt; Datumsspalte nur mobil (TT.MM. HH:MM);
     Sortieren/Filter per Drop-down oben in der Liste."""
     pytest.importorskip("playwright")
     from playwright.sync_api import expect, sync_playwright
@@ -221,11 +221,11 @@ def test_list_preview_dedup_date_column_filter_sort(tmp_path, width):
         expect(page.locator(f'.m-item[data-id="{ids[0]}"] .p')).to_have_count(0)
         expect(page.locator(f'.m-item[data-id="{ids[1]}"] .p')).to_have_count(1)
 
-        # Datumsspalte rechts: nur auf dem Handy, kompakt als TT.MM.
+        # Datumsspalte rechts: nur auf dem Handy, kompakt als TT.MM. HH:MM
         date = items.first.locator(".m-date")
         if width == 390:
             expect(date).to_be_visible()
-            expect(date).to_have_text(re.compile(r"^\d{2}\.\d{2}\.$"))
+            expect(date).to_have_text(re.compile(r"^\d{2}\.\d{2}\. \d{2}:\d{2}$"))
         else:
             expect(date).to_be_hidden()
 

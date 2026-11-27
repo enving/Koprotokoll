@@ -159,7 +159,7 @@ function renderList() {
   const items = visibleMeetings().map((m) => {
     const when = new Date(m.created_at * 1000);
     const dateFull = when.toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short" });
-    const dateShort = when.toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit" });
+    const dateShort = `${when.toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit" })} ${when.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })}`;
     const info = m.status === "done"
       ? fmt(m.duration)
       : `${STATUS[m.status] || m.status}${m.status !== "error" ? ` · ${Math.round(m.progress * 100)} %` : ""}`;
@@ -194,6 +194,7 @@ function renderList() {
         h("div", { class: "t" }, m.title),
         preview ? h("div", { class: "p", title: m.preview }, `„${preview}“`) : null,
         h("div", { class: "s" },
+          m.target ? h("span", { class: "chip", title: `Ziel: ${m.target}` }, m.target) : null,
           h("span", { class: "s-date" }, `${dateFull} · `),
           h("span", { class: "s-info" }, info))),
       h("span", { class: "m-date", title: dateFull }, dateShort));
@@ -436,6 +437,7 @@ async function openMeeting(id, { keepTab = false, seekTo = null } = {}) {
     ? `Eigene Stimme erkannt (${Math.round((own.share || 0) * 100)} % Redeanteil) – als „Ich“ zusammengefasst`
     : own?.status === "single" ? "Nur eine Stimme erkannt – als „Ich“ übernommen" : null;
   $("#m-meta").textContent = [created, m.duration ? fmt(m.duration) : null,
+    m.meta?.target ? `Ziel: ${m.meta.target}${m.meta?.target_source === "voice" ? " (am Anfang angesagt)" : ""}` : null,
     Object.keys(m.speakers).length ? `${Object.keys(m.speakers).length} Sprecher` : null,
     m.meta?.asr_language ? `Transkriptionsmodus: ${LANGUAGE_LABELS[m.meta.asr_language] || m.meta.asr_language}` : null,
     m.meta?.stop_reason === "silence" ? "Automatisch nach 5 Minuten ohne Sprache gestoppt" : null,
@@ -857,13 +859,14 @@ $("#t-language-form").addEventListener("submit", async (event) => {
   }
 });
 
-async function uploadBlob(blob, filename, title, numSpeakers, language, stopReason) {
+async function uploadBlob(blob, filename, title, numSpeakers, language, stopReason, target) {
   const fd = new FormData();
   fd.append("file", blob, filename);
   fd.append("title", title || "");
   if (numSpeakers) fd.append("num_speakers", numSpeakers);
   if (language) fd.append("language", language);
   if (stopReason) fd.append("stop_reason", stopReason);
+  if (target) fd.append("target", target);
   const m = await api("/api/meetings", { method: "POST", body: fd });
   await loadMeetings();
   await openMeeting(m.id);
@@ -878,7 +881,7 @@ $("#upload-form").addEventListener("submit", async (e) => {
   if (e.submitter?.value !== "ok") return;
   const file = $("#up-file").files[0];
   if (!file) return;
-  try { await uploadBlob(file, file.name, $("#up-title").value, $("#up-speakers").value, $("#up-language").value); }
+  try { await uploadBlob(file, file.name, $("#up-title").value, $("#up-speakers").value, $("#up-language").value, null, $("#up-target").value.trim()); }
   catch (err) { alert(`Upload fehlgeschlagen: ${err.message}`); }
   e.target.reset();
 });
@@ -886,6 +889,49 @@ $("#upload-form").addEventListener("submit", async (e) => {
 // ---------------------------------------------------------- Aufnahme
 const rec = { recorder: null, streams: [], chunks: [], start: 0, timer: null, ctx: null, raf: null, hardware: false,
   speechTimer: null, speechSession: 0, autoStopped: false, external: false, poll: null, lastStatus: null, lastKey: "" };
+
+// Nur auf iPhone/iPad: beim Aufnahme-Start laufende Wiedergabe (z. B. Musik-App)
+// pausieren/ducken, damit sie während der Aufnahme nicht plötzlich laut durchläuft.
+// Auf dem Mac wird nichts angefasst – dort laufen die Audioquellen für Koprotokoll.
+const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent)
+  || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+let duckEl = null;
+const duckedMedia = [];
+
+// 44 Bytes stummes WAV – als loopendes Audio mit Lautstärke 0 übernimmt der
+// Seitenkontext auf iOS die Audio-Session und pausiert externe Wiedergabe.
+function silentWavDataUri() {
+  const sr = 8000, len = 8;
+  const data = new Uint8Array(44 + len);
+  const dv = new DataView(data.buffer);
+  const wstr = (off, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i)); };
+  wstr(0, "RIFF"); dv.setUint32(4, 36 + len, true); wstr(8, "WAVE");
+  wstr(12, "fmt "); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+  dv.setUint32(24, sr, true); dv.setUint32(28, sr, true); dv.setUint16(32, 1, true); dv.setUint16(34, 8, true);
+  wstr(36, "data"); dv.setUint32(40, len, true);
+  let bin = "";
+  for (const b of data) bin += String.fromCharCode(b);
+  return `data:audio/wav;base64,${btoa(bin)}`;
+}
+
+async function duckOtherAudio() {
+  if (!isIOS) return;
+  document.querySelectorAll("audio, video").forEach((el) => {
+    if (!el.paused && !el.ended) { el.pause(); duckedMedia.push(el); }
+  });
+  try {
+    duckEl = new Audio(silentWavDataUri());
+    duckEl.loop = true;
+    duckEl.volume = 0;
+    duckEl.setAttribute("playsinline", "");
+    await duckEl.play();
+  } catch { duckEl = null; }
+}
+
+function unduckOtherAudio() {
+  if (duckEl) { duckEl.pause(); duckEl.removeAttribute("src"); duckEl = null; }
+  while (duckedMedia.length) duckedMedia.pop().play().catch(() => { /* Wiedergabe nicht erlaubt */ });
+}
 
 function watchBrowserSpeech(analyser) {
   const session = ++rec.speechSession;
@@ -1046,6 +1092,8 @@ $("#rec-device").addEventListener("change", updateCaptureHelp);
 async function startRecording() {
   rec.autoStopped = false;
   $("#rec-silence-status").textContent = "Stoppt nach 5 Minuten ohne erkannte Sprache und wertet die Aufnahme aus.";
+  // Nur iPhone: externe Wiedergabe (Musik) für die Dauer der Aufnahme ducken.
+  await duckOtherAudio();
   if ($("#rec-method").value === "hardware") {
     const device = $("#rec-device").value;
     if (!device) throw new Error("Bitte einen Audioeingang auswählen.");
@@ -1056,6 +1104,7 @@ async function startRecording() {
       language: $("#rec-language").value,
       channels: 2,
       sample_rate: 48000,
+      target: $("#rec-target").value.trim(),
     }));
     startCaptureView(state, false);
     return;
@@ -1106,6 +1155,7 @@ function drawLevel(analyser) {
 }
 
 function cleanupRecording() {
+  unduckOtherAudio();
   clearTimeout(rec.speechTimer);
   rec.speechSession++;
   clearInterval(rec.timer);
@@ -1132,6 +1182,7 @@ function cleanupRecording() {
 $("#btn-record").addEventListener("click", async () => {
   $("#rec-language").value = preferredLanguage();
   $("#rec-speakers").value = preferredSpeakers();
+  $("#rec-duck-note").hidden = !isIOS;
   selectRecordingMethod();
   $("#dlg-record").showModal();
   if (rec.lastStatus) applyCaptureStatus(rec.lastStatus);
@@ -1165,9 +1216,10 @@ $("#rec-stop").addEventListener("click", () => {
     const language = $("#rec-language").value;
     const speakers = $("#rec-speakers").value;
     const stopReason = rec.autoStopped ? "silence" : null;
+    const target = $("#rec-target").value.trim();
     cleanupRecording();
     $("#dlg-record").close();
-    try { await uploadBlob(blob, "aufnahme.webm", title, speakers, language, stopReason); } catch (err) { alert(`Upload fehlgeschlagen: ${err.message}`); }
+    try { await uploadBlob(blob, "aufnahme.webm", title, speakers, language, stopReason, target); } catch (err) { alert(`Upload fehlgeschlagen: ${err.message}`); }
   };
   r.stop();
 });

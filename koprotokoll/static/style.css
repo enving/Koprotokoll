@@ -55,6 +55,7 @@ input { background: var(--panel); border: 1px solid var(--line); border-radius: 
 .m-item .t { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .m-item .p { font-size: 12px; font-style: italic; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .m-item .s { font-size: 12px; color: var(--muted); }
+.m-item .chip { font-size: 11px; padding: 0 8px; margin-right: 5px; vertical-align: 1px; }
 .m-date { display: none; }
 #list-options { flex: none; }
 #list-options summary { cursor: pointer; user-select: none; color: var(--muted); font-size: 13px;

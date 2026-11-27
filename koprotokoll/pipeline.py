@@ -16,6 +16,7 @@ from .speech import (Diarizer, Transcriber, build_utterances, dominant_speaker, 
 from .speaker_names import names_from_activity
 from .summarize import LLM, summarize
 from .correction import correct
+from .targets import detect_target, load_targets
 
 log = logging.getLogger(__name__)
 
@@ -162,6 +163,15 @@ class Pipeline:
             self.db.update_meeting(meeting_id, meta={**current["meta"], "original_transcript_saved": True})
         else:
             speakers = meeting["speakers"]
+        # Ziel („an wen gerichtet“) aus den ersten gesprochenen Wörtern erkennen,
+        # wenn keines per Dialog gesetzt wurde – z. B. „Kompass, …“ am Anfang.
+        current = self.db.get_meeting(meeting_id)
+        if not current["meta"].get("target"):
+            targets = load_targets(Path(self.media_dir).parent)
+            hit = detect_target(self.db.get_segments(meeting_id), targets)
+            if hit:
+                self.db.update_meeting(meeting_id, meta={**current["meta"], "target": hit,
+                                                          "target_source": "voice"})
         preferences = self.db.correction_settings()
         if preferences["enabled"] and isinstance(self.llm, LLM):
             texts, report = correct(self.db.get_segments(meeting_id, original=True), self.llm,

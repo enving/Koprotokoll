@@ -100,6 +100,16 @@ Werten. Die Auswahl wird vor dem Aufnahmestart validiert und beim Stopp in die
 Meeting-Metadaten übernommen. Die Mac-Menüleisten-App bietet dafür eine gespeicherte
 Auswahl „Transkriptionssprache“ in ihren Einstellungen (Vorgabe: Deutsch).
 
+### Ziel einer Aufnahme (manuell oder per Sprache)
+
+`POST /api/meetings` und `POST /api/capture/start` nehmen das optionale Feld `target`
+an (z. B. `Kompass`). Es landet als `meta.target` mit `meta.target_source="manual"` am
+Meeting und steht in der Liste (`GET /api/meetings` liefert `target` pro Eintrag).
+Wird kein Ziel angegeben, erkennt die Pipeline das Ziel aus den ersten gesprochenen
+Wörtern (erste 20 Sekunden, z. B. „Kompass, …“) und setzt `target_source="voice"`.
+Eigene Ziele konfiguriert `<Datenordner>/targets.json` als JSON-Liste von Texten
+(Standard: `["Kompass"]`).
+
 ### Bestehende Aufnahme erneut transkribieren
 
 `POST /api/meetings/{id}/retranscribe` mit `{"language":"de"}` erstellt eine neue

@@ -1460,3 +1460,43 @@ def test_caldav_request_drops_auth_on_cross_host_redirect():
     finally:
         target.shutdown()
         redirector.shutdown()
+
+
+# --------------------------------------------------------------------------- Ziel (Target)
+def test_upload_with_manual_target(client, tmp_path):
+    r = client.post("/api/meetings", files={"file": ("a.wav", wav_bytes(tmp_path, 1), "audio/wav")},
+                    data={"target": "Kompass"})
+    assert r.status_code == 201
+    mid = r.json()["id"]
+    m = client.get(f"/api/meetings/{mid}").json()
+    assert m["meta"]["target"] == "Kompass" and m["meta"]["target_source"] == "manual"
+    row = [x for x in client.get("/api/meetings").json() if x["id"] == mid][0]
+    assert row["target"] == "Kompass"
+    # ohne Ziel bleibt das Feld leer
+    r2 = client.post("/api/meetings", files={"file": ("b.wav", wav_bytes(tmp_path, 1), "audio/wav")})
+    assert r2.status_code == 201
+
+
+def test_target_detected_from_voice(client, tmp_path, monkeypatch):
+    import test_koprotokoll
+    monkeypatch.setattr(test_koprotokoll, "SCRIPT", [
+        (0.0, 0, "Kompass, bitte notiere: Der Launch ist am Freitag."),
+        (5.0, 0, "Alles klar, ich kümmere mich drum."),
+    ])
+    r = client.post("/api/meetings", files={"file": ("c.wav", wav_bytes(tmp_path, 1), "audio/wav")})
+    m = wait_done(client, r.json()["id"])
+    assert m["meta"]["target"] == "Kompass" and m["meta"]["target_source"] == "voice"
+
+    # „Kompass“ erst nach 20 s ist kein Ziel
+    monkeypatch.setattr(test_koprotokoll, "SCRIPT", [
+        (0.0, 0, "Hallo zusammen, willkommen."),
+        (60.0, 0, "Zum Kompass schicken wir das später."),
+    ])
+    r2 = client.post("/api/meetings", files={"file": ("d.wav", wav_bytes(tmp_path, 1), "audio/wav")})
+    m2 = wait_done(client, r2.json()["id"])
+    assert "target" not in m2["meta"]
+    # manuelles Ziel gewinnt gegenüber der Spracherkennung
+    r3 = client.post("/api/meetings", files={"file": ("e.wav", wav_bytes(tmp_path, 1), "audio/wav")},
+                     data={"target": "Kanal"})
+    m3 = wait_done(client, r3.json()["id"])
+    assert m3["meta"]["target"] == "Kanal" and m3["meta"]["target_source"] == "manual"
