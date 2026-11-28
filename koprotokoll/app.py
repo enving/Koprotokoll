@@ -716,20 +716,34 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         return result
 
     @api.get("/api/jarvis/audio/latest", tags=["jarvis"])
-    def jarvis_audio_latest():
+    def jarvis_audio_latest(wait: int = 0):
+        """Neueste Audio-Antwort. Mit wait>0 long-poll: liefert erst einen Job, der waehrend
+        des Wartens neu entstanden ist (ts >= Request-Start), sonst 404 nach wait Sekunden."""
+        import time as _time
         from . import jarvis
-        job = jarvis.latest_job(s.data_dir / "jarvis")
-        if job is None or not job.get("audio"):
-            raise HTTPException(404, "Keine Audio-Antwort vorhanden")
-        return FileResponse(s.data_dir / "jarvis" / job["audio"], media_type="audio/mpeg")
+        t0 = _time.time()
+        deadline = t0 + min(max(wait, 0), 300)
+        while True:
+            job = jarvis.latest_job(s.data_dir / "jarvis")
+            if job and job.get("audio") and job.get("ts", 0) >= t0 - 2:
+                return FileResponse(s.data_dir / "jarvis" / job["audio"], media_type="audio/mpeg")
+            if _time.time() >= deadline:
+                raise HTTPException(404, "Noch keine neue Audio-Antwort")
+            _time.sleep(2)
 
     @api.get("/api/jarvis/audio/{meeting_id}", tags=["jarvis"])
-    def jarvis_audio(meeting_id: int):
+    def jarvis_audio(meeting_id: int, wait: int = 0):
+        """Audio-Antwort zu einem Meeting; mit wait>0 long-poll bis fertig oder Timeout."""
+        import time as _time
         from . import jarvis
-        job = next((j for j in jarvis.list_jobs(s.data_dir / "jarvis") if j.get("meeting_id") == meeting_id), None)
-        if job is None or not job.get("audio"):
-            raise HTTPException(404, "Keine Audio-Antwort für dieses Meeting")
-        return FileResponse(s.data_dir / "jarvis" / job["audio"], media_type="audio/mpeg")
+        deadline = _time.time() + min(max(wait, 0), 300)
+        while True:
+            job = next((j for j in jarvis.list_jobs(s.data_dir / "jarvis") if j.get("meeting_id") == meeting_id), None)
+            if job and job.get("audio"):
+                return FileResponse(s.data_dir / "jarvis" / job["audio"], media_type="audio/mpeg")
+            if _time.time() >= deadline:
+                raise HTTPException(404, "Keine Audio-Antwort für dieses Meeting")
+            _time.sleep(2)
 
     @api.get("/api/labels", tags=["classification"])
     def get_labels():

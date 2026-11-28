@@ -15,15 +15,18 @@ from urllib.parse import urlsplit
 def create_shortcut(transcribe_endpoint: str, audio_endpoint: str, wait_seconds: int) -> dict:
     for ep in (transcribe_endpoint, audio_endpoint):
         url = urlsplit(ep)
-        if url.scheme != 'https' or not url.hostname or url.username or url.password or url.query or url.fragment:
-            raise ValueError('HTTPS-Adressen ohne Zugangsdaten, Suchparameter oder Fragment angeben.')
+        if url.scheme != 'https' or not url.hostname or url.username or url.password or url.fragment:
+            raise ValueError('HTTPS-Adressen ohne Zugangsdaten oder Fragment angeben.')
     if not 1 <= wait_seconds <= 600:
         raise ValueError('wait-sekunden zwischen 1 und 600')
 
     def uid():
         return str(uuid.uuid4()).upper()
 
-    key_id, audio_id, upload_id, wait_id, reply_id, view_id = [uid() for _ in range(6)]
+    key_id, audio_id, upload_id, reply_id, view_id = [uid() for _ in range(5)]
+    # Long-Poll serverseitig: der Server haelt den GET bis zu wait_seconds offen und liefert
+    # erst die waehrenddessen neu entstandene Audio-Antwort (oder 404 nach Timeout).
+    audio_url = audio_endpoint + ('&' if '?' in audio_endpoint else '?') + f'wait={wait_seconds}'
 
     def text(value):
         return {'WFSerializationType': 'WFTextTokenString', 'Value': {'string': value}}
@@ -56,8 +59,7 @@ def create_shortcut(transcribe_endpoint: str, audio_endpoint: str, wait_seconds:
                                   field('file', audio, 5), field('language', text('de')),
                                   field('save_meeting', text('1')), field('num_speakers', text('1')),
                                   field('response_format', text('text'))])}),
-        action('wait', {'UUID': wait_id, 'WFWaitDuration': text(str(wait_seconds))}),
-        action('downloadurl', {'UUID': reply_id, 'WFURL': audio_endpoint, 'WFHTTPMethod': 'GET',
+        action('downloadurl', {'UUID': reply_id, 'WFURL': audio_url, 'WFHTTPMethod': 'GET',
                               'WFHTTPHeaders': dictionary([field('Authorization', headers)])}),
         action('quicklook', {'UUID': view_id, 'WFInput': output(reply_id, 'Inhalte von URL')}),
     ]
@@ -80,8 +82,8 @@ def main():
                         help='z. B. https://mac.example.ts.net:8444/v1/audio/transcriptions')
     parser.add_argument('--audio-endpoint', required=True,
                         help='z. B. https://mac.example.ts.net:8444/api/jarvis/audio/latest')
-    parser.add_argument('--wait-seconds', type=int, default=90,
-                        help='Wartezeit zwischen Diktat und Anhören (Default 90)')
+    parser.add_argument('--wait-seconds', type=int, default=240,
+                        help='Long-Poll-Timeout serverseitig in Sekunden (Default 240)')
     parser.add_argument('--output', default='Jarvis-sprechen-und-anhoeren.shortcut')
     args = parser.parse_args()
     Path(args.output).write_bytes(plistlib.dumps(
