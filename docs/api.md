@@ -439,6 +439,18 @@ Streaming und ein zusätzlicher Worker sind nicht Bestandteil dieser Erweiterung
 TTS verwendet weiterhin den konfigurierten Audio-Endpunkt. Welche lokalen Quellen und
 Werkzeuge der Harness verwenden darf, legt dessen lokale Konfiguration fest.
 
+Beispiel für Vibe mit stdin-Unterstützung (lokal am 28.11.2026 geprüft):
+
+```bash
+export KOPROTOKOLL_JARVIS_ANSWER_CMD='vibe -p --output text --max-turns 1 --time-limit 60 --workdir /pfad/zum/kontext'
+```
+
+Vibe verwendet sein konfiguriertes Modell; der lokale CLI-Aufruf allein bedeutet keine
+lokale Modellrechnung. Im synthetischen Praxistest lieferte Vibe den nur im Zusatzkontext
+enthaltenen Namen „Kupferfink“. Antwortdatei und Meeting-Metadaten enthielten dieselbe
+Antwort; der direkte LLM-Fallback war für die Prüfung gesperrt. Geprüft wurde ein einzelner
+Antwortlauf ohne Werkzeugaufrufe, TTS oder Zugriff auf persönliche Wissensquellen.
+
 Endpunkte (alle mit API-Schlüssel): `GET /api/jarvis` (Liste), `GET /api/jarvis/latest`
 (neuester Job), `POST /api/jarvis/run/{meeting_id}` (manuell auslösen),
 `GET /api/jarvis/audio/latest` und `GET /api/jarvis/audio/{meeting_id}` (mp3).
@@ -450,5 +462,6 @@ erzeugt einen Kurzbefehl, der die neueste Audio-Antwort lädt und per **Quick Lo
 beim Import abgefragt, wie beim Diktat-Kurzbefehl. Für ein normales Gespräch ohne zweites
 Antippen: `python scripts/create_iphone_jarvis_shortcut.py --transcribe-endpoint
 https://<mac>.ts.net:8444/v1/audio/transcriptions --audio-endpoint
-https://<mac>.ts.net:8444/api/jarvis/audio/latest --wait-seconds 90` — Aufnahme, Upload,
-Wartezeit, dann automatisch die Audio-Antwort anhören.
+https://<mac>.ts.net:8444/api/jarvis/audio/latest --wait-seconds 240` — Aufnahme, Upload, dann long-poll auf die Audio-Antwort
+(`?wait=240`), dann automatisch anhören. Ohne Antippen via Siri: Kurzbefehl öffnen →
+Teilen → „Zu Siri hinzufügen" → Phrase z. B. „Hey Siri, Jarvis“.
