@@ -85,8 +85,8 @@ def main():
                         help='z. B. https://mac.example.ts.net:8444/v1/audio/transcriptions')
     parser.add_argument('--audio-endpoint', required=True,
                         help='z. B. https://mac.example.ts.net:8444/api/jarvis/audio/latest')
-    parser.add_argument('--wait-seconds', type=int, default=240,
-                        help='Long-Poll-Timeout serverseitig in Sekunden (Default 240)')
+    parser.add_argument('--wait-seconds', type=int, default=60,
+                        help='Long-Poll-Timeout serverseitig in Sekunden (Default 60; iOS bricht laengere Requests ab)')
     parser.add_argument('--output', default='Jarvis-sprechen-und-anhoeren.shortcut')
     args = parser.parse_args()
     Path(args.output).write_bytes(plistlib.dumps(
