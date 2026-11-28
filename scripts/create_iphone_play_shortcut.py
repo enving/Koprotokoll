@@ -42,9 +42,9 @@ def create_shortcut(endpoint: str) -> dict:
         action('gettext', {'UUID': key_id, 'WFTextActionText': 'API-SCHLUESSEL-BEIM-IMPORT-EINTRAGEN'}),
         action('downloadurl', {'UUID': dl_id, 'WFURL': endpoint, 'WFHTTPMethod': 'GET',
                               'WFHTTPHeaders': dictionary([field('Authorization', headers)])}),
-        # Quick Look statt playaudio: playaudio erscheint in aktuellen iOS-Versionen als
-        # „Unbekannte Aktion“; Quick Look spielt Medien (auch mp3) stabil ab.
-        action('quicklook', {'UUID': dl_id + 'QL', 'WFInput': output(dl_id, 'Inhalte von URL')}),
+        # playsound = „Sound abspielen“ (stabiler Identifier; playaudio/quicklook erscheinen
+        # in aktuellen iOS-Versionen als „Unbekannte Aktion“).
+        action('playsound', {'UUID': dl_id + 'PS', 'WFInput': output(dl_id, 'Inhalte von URL')}),
     ]
     return {
         'WFWorkflowClientVersion': '4110.0.1', 'WFWorkflowMinimumClientVersion': 900,

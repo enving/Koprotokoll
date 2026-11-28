@@ -61,7 +61,9 @@ def create_shortcut(transcribe_endpoint: str, audio_endpoint: str, wait_seconds:
                                   field('response_format', text('text'))])}),
         action('downloadurl', {'UUID': reply_id, 'WFURL': audio_url, 'WFHTTPMethod': 'GET',
                               'WFHTTPHeaders': dictionary([field('Authorization', headers)])}),
-        action('quicklook', {'UUID': view_id, 'WFInput': output(reply_id, 'Inhalte von URL')}),
+        # playsound = „Sound abspielen" (stabiler Identifier; playaudio/quicklook erscheinen
+        # in aktuellen iOS-Versionen als „Unbekannte Aktion“).
+        action('playsound', {'UUID': view_id, 'WFInput': output(reply_id, 'Inhalte von URL')}),
     ]
     return {
         'WFWorkflowClientVersion': '4110.0.1', 'WFWorkflowMinimumClientVersion': 900,
