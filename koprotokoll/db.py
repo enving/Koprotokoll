@@ -187,10 +187,26 @@ class Database:
             row = self._conn.execute("SELECT * FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
         return _meeting(row) if row else None
 
-    def list_meetings(self) -> list[dict]:
+    def add_labels(self, meeting_id: int, labels: list[str]) -> list[str]:
+        """Klassifikations-Labels additiv übernehmen (nie entfernen); sortierte Gesamtliste."""
+        with self._lock:
+            meeting = self.get_meeting(meeting_id)
+            if meeting is None:
+                return []
+            merged = sorted({*(meeting["meta"].get("labels") or []),
+                             *(str(l).strip() for l in labels if str(l).strip())})
+            self.update_meeting(meeting_id, meta={**meeting["meta"], "labels": merged})
+            return merged
+
+    def list_meetings(self, label: str | None = None, nolabel: str | None = None) -> list[dict]:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM meetings ORDER BY created_at DESC").fetchall()
-        return [_meeting(r) for r in rows]
+        out = [_meeting(r) for r in rows]
+        if label:
+            out = [m for m in out if label in (m["meta"].get("labels") or [])]
+        if nolabel:
+            out = [m for m in out if nolabel not in (m["meta"].get("labels") or [])]
+        return out
 
     def meeting_previews(self, max_words: int = 10) -> dict[int, str]:
         """Erste gesprochene Wörter je Meeting als Vorschau für die Meeting-Liste."""
@@ -329,7 +345,7 @@ class Database:
         return result
 
     def search(self, query: str, meeting_id: int | None = None, limit: int = 50,
-               any_word: bool = False) -> list[dict]:
+               any_word: bool = False, label: str | None = None) -> list[dict]:
         fts_query = _fts_query(query, any_word)
         if not fts_query:
             return []
@@ -354,6 +370,9 @@ class Database:
             names = json.loads(d.pop("speakers") or "{}")
             d["speaker_name"] = names.get(d["speaker"], d["speaker"])
             out.append(d)
+        if label is not None:
+            allowed = {m["id"] for m in self.list_meetings(label=label)}
+            out = [d for d in out if d["meeting_id"] in allowed]
         return out
 
     # -- Markierungen (Soundbites, Action Items, Kommentare) ------------------

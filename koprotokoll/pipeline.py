@@ -15,7 +15,9 @@ from .speech import (Diarizer, Transcriber, build_utterances, dominant_speaker, 
                      transcription_info)
 from .speaker_names import names_from_activity
 from .summarize import LLM, summarize
+from .classify import Classifier, KeywordClassifier, classify_meeting
 from .correction import correct
+from .labels import resolve_label_set
 from .targets import detect_target, load_targets
 
 log = logging.getLogger(__name__)
@@ -28,11 +30,14 @@ class Pipeline:
     def __init__(self, db: Database, media_dir: Path, transcriber: Transcriber,
                  diarizer: Diarizer | None, llm: LLM | None, events: EventBus | None = None,
                  select_transcriber: Callable[[str], Transcriber] | None = None,
-                 default_language: str = "auto", dominant_share: float = 0.8):
+                 default_language: str = "auto", dominant_share: float = 0.8,
+                 classifier: Classifier | None = None, labels_file: str | None = None):
         self.db, self.media_dir, self.events = db, media_dir, events
         self.transcriber, self.diarizer, self.llm = transcriber, diarizer, llm
         self.select_transcriber, self.default_language = select_transcriber, default_language
         self.dominant_share = dominant_share
+        self.classifier = classifier or KeywordClassifier()
+        self.labels_file = labels_file
         self._queue: queue.Queue[int] = queue.Queue()
         self._thread = threading.Thread(target=self._run, name="pipeline", daemon=True)
         self._thread.start()
@@ -192,6 +197,13 @@ class Pipeline:
         if current["meta"].get("summary_speakers_changed"):
             fields["meta"] = {**current["meta"], "summary_speakers_changed": False}
         self.db.update_meeting(meeting_id, **fields)
+        # Klassifikation als eigener, wiederholbarer Schritt nach Abschluss (Issue #62;
+        # das Modell selbst kommt mit #61 – bis dahin Keyword-Heuristik bzw. eigener Classifier).
+        try:
+            label_set = resolve_label_set(Path(self.media_dir).parent, self.labels_file)
+            classify_meeting(self.db, meeting_id, self.classifier, label_set)
+        except Exception as e:  # noqa: BLE001 – Klassifikation darf die Pipeline nie stoppen
+            log.warning("Klassifikation fehlgeschlagen: %s", e)
         self._emit("meeting.completed", meeting_id)
 
     def _emit(self, event: str, meeting_id: int) -> None:
@@ -217,4 +229,5 @@ def meeting_payload(m: dict) -> dict:
                                     "speakers", "summary", "meta")}
     # Die rohe personenbezogene Beobachtungsreihe gehört nicht in externe Webhooks.
     payload["meta"] = {k: v for k, v in (m.get("meta") or {}).items() if k not in ("speaker_activity", "manual_speakers", "automatic_speakers", "speaker_correction")}
+    payload["labels"] = (m.get("meta") or {}).get("labels", [])
     return payload
