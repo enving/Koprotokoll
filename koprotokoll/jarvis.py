@@ -101,22 +101,58 @@ def build_tts_body(answer: str, settings: Settings, ref_audio_b64: str | None) -
     return body
 
 
-def tts_speech(answer: str, settings: Settings, out_path: Path) -> Path:
-    """Antwort per TTS (audio/speech) als mp3 speichern. Stimme ODER lokales Referenz-Audio."""
-    ref_b64 = None
-    if not settings.jarvis_voice_id and settings.jarvis_ref_audio:
-        import base64
-        ref_b64 = base64.b64encode(Path(settings.jarvis_ref_audio).read_bytes()).decode()
-    body = build_tts_body(answer, settings, ref_b64)
-    headers = {"Content-Type": "application/json", "Accept": "audio/mpeg"}
+def _tts_headers(settings: Settings, accept: str) -> dict:
+    headers = {"Content-Type": "application/json", "Accept": accept}
     if settings.llm_api_key and settings.llm_api_key != "local":
         headers["Authorization"] = f"Bearer {settings.llm_api_key}"
+    return headers
+
+
+def _ref_audio_b64(settings: Settings) -> str | None:
+    if not settings.jarvis_voice_id and settings.jarvis_ref_audio:
+        import base64
+        return base64.b64encode(Path(settings.jarvis_ref_audio).read_bytes()).decode()
+    return None
+
+
+def tts_speech(answer: str, settings: Settings, out_path: Path) -> Path:
+    """Antwort per TTS (audio/speech) als mp3 speichern. Stimme ODER lokales Referenz-Audio."""
+    body = build_tts_body(answer, settings, _ref_audio_b64(settings))
     req = urllib.request.Request(
         settings.llm_base_url.rstrip("/") + "/audio/speech",
-        data=json.dumps(body).encode(), headers=headers, method="POST",
+        data=json.dumps(body).encode(), headers=_tts_headers(settings, "audio/mpeg"), method="POST",
     )
     with urllib.request.build_opener(NoRedirect).open(req, timeout=settings.jarvis_timeout) as r:
         out_path.write_bytes(r.read())
+    return out_path
+
+
+def tts_speech_stream(answer: str, settings: Settings, out_path: Path) -> Path:
+    """TTS mit stream=true (SSE): speech.audio.delta-Events chunkweise als mp3 in out_path
+    schreiben und nach jedem Chunk flushen — Datei ist ab dem ersten Chunk abspielbar."""
+    import base64
+    body = build_tts_body(answer, settings, _ref_audio_b64(settings))
+    body["stream"] = True
+    req = urllib.request.Request(
+        settings.llm_base_url.rstrip("/") + "/audio/speech",
+        data=json.dumps(body).encode(), headers=_tts_headers(settings, "text/event-stream"), method="POST",
+    )
+    with urllib.request.build_opener(NoRedirect).open(req, timeout=settings.jarvis_timeout) as r, \
+            open(out_path, "wb") as f:
+        for raw in r:
+            line = raw.decode(errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                ev = json.loads(payload)
+            except ValueError:
+                continue
+            if ev.get("type") == "speech.audio.delta" and ev.get("audio_data"):
+                f.write(base64.b64decode(ev["audio_data"]))
+                f.flush()
     return out_path
 
 
@@ -147,14 +183,26 @@ def run_meeting(db, meeting_id: int, llm: LLM, settings: Settings, out_dir: Path
         "ts": time.time(),
     }
     if settings.jarvis_voice_id or settings.jarvis_ref_audio:
+        mp3 = out_dir / f"{meeting_id}.mp3"
+        result["audio"] = mp3.name
+        result["status"] = "streaming"
+        # JSON vor dem TTS schreiben, damit partial-Abrufe die wachsende Datei sofort liefern.
+        (out_dir / f"{meeting_id}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
         try:
-            mp3 = out_dir / f"{meeting_id}.mp3"
-            tts_speech(answer, settings, mp3)
-            result["audio"] = mp3.name
-        except Exception as e:  # noqa: BLE001 – Antwort bleibt auch ohne Audio nutzbar
-            log.warning("jarvis: TTS fehlgeschlagen: %s", e)
-            result["status"] = "ok_no_audio"
-            result["tts_error"] = str(e)[:300]
+            tts_speech_stream(answer, settings, mp3)
+            result["streamed"] = True
+        except Exception as e:  # noqa: BLE001 – Fallback auf non-streaming, dann ohne Audio
+            log.warning("jarvis: TTS-Stream fehlgeschlagen, Fallback non-stream: %s", e)
+            try:
+                tts_speech(answer, settings, mp3)
+                result["streamed"] = False
+            except Exception as e2:  # noqa: BLE001
+                log.warning("jarvis: TTS fehlgeschlagen: %s", e2)
+                result["status"] = "ok_no_audio"
+                result["tts_error"] = str(e2)[:300]
+                result["audio"] = None
+        if result.get("audio"):
+            result["status"] = "ok"
     (out_dir / f"{meeting_id}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
     meeting = db.get_meeting(meeting_id)
     if meeting is not None:

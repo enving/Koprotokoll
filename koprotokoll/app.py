@@ -33,7 +33,8 @@ from .calendar_source import CalendarEvent
 from .capture import HardwareRecorder
 from .config import CALDAV_PRESETS, Settings
 from .db import Database
-from .labels import LabelSetError, resolve_label_set
+from .labels import LabelSet, LabelSetError, resolve_label_set
+from .classify import Classifier, KeywordClassifier, classify_meeting
 from .drafts import draft_targets, open_draft, recap_eml
 from .events import EVENTS, EventBus
 from .export import export
@@ -81,10 +82,17 @@ class TranscriptVersionIn(BaseModel):
 class MeetingPatch(BaseModel):
     title: str | None = None
     speakers: dict[str, str] | None = None
+    labels: list[str] | None = None  # None = unverändert, [] = Labels entfernen
 
 
 class BulkDeleteIn(BaseModel):
     ids: list[int]
+
+
+class ClassifyAllIn(BaseModel):
+    """Backfill-Optionen: nur Meetings ohne bisherige Labels neu klassifizieren."""
+
+    only_unlabeled: bool = False
 
 
 class BookmarkIn(BaseModel):
@@ -234,7 +242,8 @@ OLLAMA_SETUP_STEPS = [
 
 def create_app(settings: Settings | None = None, transcriber: Transcriber | None = None,
                diarizer: Diarizer | None = None, llm: LLM | None = None,
-               google: GoogleClient | None = None, background: bool = True) -> FastAPI:
+               google: GoogleClient | None = None, background: bool = True,
+               classifier: Classifier | None = None) -> FastAPI:
     s = settings or Settings()
     s.ensure_dirs()
     db = Database(s.db_path)
@@ -262,10 +271,13 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         diarizer = SherpaDiarizer(s.models_dir, s.diarization_threshold)
     if llm is None:
         llm = LLM(s)
+    if classifier is None:
+        classifier = KeywordClassifier()
     events = EventBus(db)
     pipeline = Pipeline(db, s.media_dir, transcriber, diarizer, llm, events,
                         select_transcriber=None if custom_transcriber else select_transcriber,
-                        default_language=default_mode, dominant_share=s.dominant_speaker_share)
+                        default_language=default_mode, dominant_share=s.dominant_speaker_share,
+                        classifier=classifier, labels_file=s.labels_file)
     capture = HardwareRecorder(s.data_dir / "captures")
     capture_lock = threading.RLock()
     speech_detector = SpeechDetector(Path(s.asr_vad_path).expanduser() if s.asr_vad_path
@@ -716,30 +728,31 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         return result
 
     @api.get("/api/jarvis/audio/latest", tags=["jarvis"])
-    def jarvis_audio_latest(wait: int = 0):
-        """Neueste Audio-Antwort. Mit wait>0 long-poll: liefert erst einen Job, der waehrend
-        des Wartens neu entstanden ist (ts >= Request-Start), sonst 404 nach wait Sekunden."""
+    def jarvis_audio_latest(wait: int = 0, partial: int = 0):
+        """Neueste Audio-Antwort. wait>0: long-poll bis neuer Job (ts >= Request-Start). partial=1:
+        liefert die Datei sofort, sobald sie (auch unfertig, status streaming) existiert."""
         import time as _time
         from . import jarvis
         t0 = _time.time()
         deadline = t0 + min(max(wait, 0), 300)
         while True:
             job = jarvis.latest_job(s.data_dir / "jarvis")
-            if job and job.get("audio") and job.get("ts", 0) >= t0 - 2:
+            if job and job.get("audio") and (partial or job.get("ts", 0) >= t0 - 2):
                 return FileResponse(s.data_dir / "jarvis" / job["audio"], media_type="audio/mpeg")
             if _time.time() >= deadline:
                 raise HTTPException(404, "Noch keine neue Audio-Antwort")
             _time.sleep(2)
 
     @api.get("/api/jarvis/audio/{meeting_id}", tags=["jarvis"])
-    def jarvis_audio(meeting_id: int, wait: int = 0):
-        """Audio-Antwort zu einem Meeting; mit wait>0 long-poll bis fertig oder Timeout."""
+    def jarvis_audio(meeting_id: int, wait: int = 0, partial: int = 0):
+        """Audio-Antwort zu einem Meeting; wait>0: long-poll bis fertig; partial=1: sofort
+        liefern, sobald die Datei existiert (auch unfertig)."""
         import time as _time
         from . import jarvis
         deadline = _time.time() + min(max(wait, 0), 300)
         while True:
             job = next((j for j in jarvis.list_jobs(s.data_dir / "jarvis") if j.get("meeting_id") == meeting_id), None)
-            if job and job.get("audio"):
+            if job and job.get("audio") and (partial or job.get("status") == "ok"):
                 return FileResponse(s.data_dir / "jarvis" / job["audio"], media_type="audio/mpeg")
             if _time.time() >= deadline:
                 raise HTTPException(404, "Keine Audio-Antwort für dieses Meeting")
@@ -760,13 +773,15 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         }
 
     @api.get("/api/meetings")
-    def list_meetings():
+    def list_meetings(label: str | None = None, nolabel: str | None = None):
+        """Meeting-Liste; `label` filtert auf Meetings mit diesem Label, `nolabel` ohne dieses."""
         previews = db.meeting_previews()
         out = []
-        for m in db.list_meetings():
+        for m in db.list_meetings(label=label or None, nolabel=nolabel or None):
             row = {k: m[k] for k in ("id", "title", "created_at", "duration", "status", "progress", "error")}
             row["preview"] = previews.get(m["id"], "")
             row["target"] = (m.get("meta") or {}).get("target")
+            row["labels"] = (m.get("meta") or {}).get("labels", [])
             out.append(row)
         return out
 
@@ -863,7 +878,7 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
     @api.post("/api/meetings", status_code=201)
     def upload(file: UploadFile = File(...), title: str = Form(""), num_speakers: int | None = Form(None),
                language: str | None = Form(None), stop_reason: str | None = Form(None),
-               target: str | None = Form(None)):
+               target: str | None = Form(None), labels: str | None = Form(None)):
         name = Path(file.filename or "aufnahme.webm").name
         ext = Path(name).suffix.lower()
         if ext not in ALLOWED_EXT:
@@ -876,10 +891,12 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
         target = (target or "").strip() or None
+        label_list = sorted({l.strip() for l in (labels or "").split(",") if l.strip()})
         meeting_id = db.create_meeting(title.strip() or Path(name).stem, Path(name).stem,
                                        num_speakers if num_speakers and num_speakers > 0 else None,
                                        meta={"asr_language": mode, **({"stop_reason": stop_reason} if stop_reason else {}),
-                                             **({"target": target, "target_source": "manual"} if target else {})})
+                                             **({"target": target, "target_source": "manual"} if target else {}),
+                                             **({"labels": label_list} if label_list else {})})
         dst = s.media_dir / f"{meeting_id}{ext}"
         with dst.open("wb") as out:
             shutil.copyfileobj(file.file, out)
@@ -894,6 +911,7 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         m["audio"] = ({"suffix": audio.suffix.lower() or ".wav", "bytes": audio.stat().st_size}
                       if audio else None)
         m.pop("audio_path", None)
+        m["labels"] = (m.get("meta") or {}).get("labels", [])
         m["segments"] = db.get_segments(meeting_id)
         m["bookmarks"] = db.list_bookmarks(meeting_id)
         m["talk_time"] = talk_time(m["segments"])
@@ -936,6 +954,9 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         if patch.speakers is not None:
             db.merge_speaker_names(meeting_id, {k: v.strip() for k, v in patch.speakers.items() if v.strip()},
                                    manual=True)
+        if patch.labels is not None:
+            fields["meta"] = {**m["meta"],
+                              "labels": sorted({l.strip() for l in patch.labels if l.strip()})}
         db.update_meeting(meeting_id, **fields)
         return {"ok": True}
 
@@ -956,6 +977,37 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             _delete_meeting_files(m)
             deleted.append(mid)
         return {"ok": True, "deleted": deleted}
+
+    def _label_set_or_400() -> LabelSet:
+        try:
+            return resolve_label_set(s.data_dir, s.labels_file)
+        except LabelSetError as e:
+            raise HTTPException(400, str(e)) from e
+
+    @api.post("/api/meetings/classify-all")
+    def classify_all_meetings(body: ClassifyAllIn | None = None):
+        """Backfill: alle fertigen Meetings (erneut) klassifizieren – Labels additiv, ohne Datenverlust."""
+        only_unlabeled = bool(body and body.only_unlabeled)
+        label_set = _label_set_or_400()
+        classified, skipped = [], 0
+        for m in db.list_meetings():
+            if m["status"] not in ("done", "error"):
+                skipped += 1
+                continue
+            if only_unlabeled and (m["meta"].get("labels") or []):
+                skipped += 1
+                continue
+            r = classify_meeting(db, m["id"], classifier, label_set)
+            classified.append({"id": r["id"], "labels": r["labels"]})
+        return {"ok": True, "classified": len(classified), "skipped": skipped, "meetings": classified}
+
+    @api.post("/api/meetings/{meeting_id}/classify")
+    def classify_one_meeting(meeting_id: int):
+        """Ein einzelnes Meeting nachträglich klassifizieren (Backfill)."""
+        m = meeting_or_404(meeting_id)
+        if m["status"] not in ("done", "error"):
+            raise HTTPException(409, "Die Aufnahme wird noch verarbeitet. Bitte warten.")
+        return classify_meeting(db, meeting_id, classifier, _label_set_or_400())
 
     @api.post("/api/meetings/{meeting_id}/single-speaker")
     def single_speaker(meeting_id: int):
@@ -1022,8 +1074,9 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
                         headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
     @api.get("/api/search")
-    def search(q: str, meeting_id: int | None = None):
-        return db.search(q, meeting_id)
+    def search(q: str, meeting_id: int | None = None, label: str | None = None):
+        """Volltextsuche; `label` schränkt auf Meetings mit diesem Klassifikations-Label ein."""
+        return db.search(q, meeting_id, label=label)
 
     # -- OpenAI-kompatible Transkription (z. B. für Kodiktat) ------------------------------
     @api.post("/v1/audio/transcriptions", tags=["openai"])

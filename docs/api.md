@@ -28,7 +28,8 @@ curl -H "Authorization: Bearer $KEY" -o aufnahme.wav "http://localhost:8000/api/
 | Bereich | Endpunkte |
 |---|---|
 | Meetings | `GET/POST /api/meetings`, `GET/PATCH/DELETE /api/meetings/{id}`, `POST /api/meetings/bulk-delete` (`{"ids": […]}` löscht mehrere auf einmal), `…/audio` (`?download=1` als Datei), `…/export`, `…/summarize`, `…/ask`, `…/bookmarks` |
-| Suche | `GET /api/search?q=` |
+| Suche | `GET /api/search?q=` (optional `&label=…` schränkt auf Meetings mit diesem Label ein) |
+| Klassifikation | `GET /api/labels`, `POST /api/meetings/{id}/classify`, `POST /api/meetings/classify-all` |
 | Bots | `POST/GET /api/bots`, `GET/DELETE /api/bots/{id}` |
 | Webhooks | `GET/POST /api/webhooks`, `DELETE /api/webhooks/{id}`, `POST /api/webhooks/{id}/test` |
 | Transkription (OpenAI-kompatibel) | `POST /v1/audio/transcriptions` |
@@ -40,7 +41,10 @@ curl -H "Authorization: Bearer $KEY" -o aufnahme.wav "http://localhost:8000/api/
 `GET /api/meetings` liefert pro Meeting `id`, `title`, `created_at`, `duration`, `status`,
 `progress`, `error` und zusätzlich `preview` – die ersten gesprochenen Wörter des Transkripts
 (max. 10 Wörter, leer solange die Aufnahme noch verarbeitet wird), die die Oberfläche in der
-Meeting-Liste anzeigt.
+Meeting-Liste anzeigt – sowie `labels` (Klassifikations-Labels des Meetings). Mit
+`?label=meeting` liefert die Liste nur Meetings mit diesem Label, `?nolabel=privat` alle
+ohne dieses Label. `GET /api/meetings/{id}` liefert `labels` ebenfalls auf oberster Ebene
+und das letzte Klassifikations-Protokoll unter `meta.classification`.
 
 `GET /api/labels` liefert das aktive Klassifikations-Label-Set: `source` (Dateipfad oder
 `standard`), `threshold` und `labels` (je `name`, `description`, `examples`). Ein
@@ -115,6 +119,32 @@ Wird kein Ziel angegeben, erkennt die Pipeline das Ziel aus den ersten gesproche
 Wörtern (erste 20 Sekunden, z. B. „Kompass, …“) und setzt `target_source="voice"`.
 Eigene Ziele konfiguriert `<Datenordner>/targets.json` als JSON-Liste von Texten
 (Standard: `["Kompass"]`).
+
+### Klassifikation: Labels, Backfill und Filter
+
+Jedes Meeting kann Klassifikations-Labels tragen (`meta.labels`, z. B. `privat`, `notiz`,
+`diktat`, `aufgabe`, `meeting` – das aktive Set siehe `GET /api/labels`). Beim Anlegen
+akzeptiert `POST /api/meetings` das optionale Multipart-Feld `labels` (kommagetrennt),
+`PATCH /api/meetings/{id}` setzt `labels` als JSON-Liste (`[]` räumt auf, `null` lässt sie
+unverändert).
+
+- `POST /api/meetings/{id}/classify` klassifiziert ein einzelnes fertiges Meeting neu
+  (Backfill) und antwortet mit `{"id", "labels", "classification"}`. Noch laufende
+  Aufnahmen liefern `409`, unbekannte IDs `404`.
+- `POST /api/meetings/classify-all` klassifiziert alle fertigen Meetings auf einmal;
+  optional `{"only_unlabeled": true}`, um bereits gelabelte zu überspringen. Antwort:
+  `{"ok", "classified", "skipped", "meetings": [{"id", "labels"}, …]}`.
+- Backfill ist **additiv**: bestehende Labels, Titel und Notizen bleiben erhalten, neue
+  Labels werden ergänzt. Das Klassifikations-Protokoll (Engine, Zeitpunkt, Schwelle,
+  Scores) landet in `meta.classification`.
+- Neue Meetings werden nach Abschluss der Pipeline automatisch klassifiziert; Webhooks
+  (`meeting.completed`) liefern `labels` im Payload.
+
+Der Klassifizierer läuft lokal und ist austauschbar: bis das Modell aus Issue #61 steht,
+greift eine Keyword-Heuristik (`engine: "keyword-heuristik"`). Die Oberfläche bietet
+„Alle neu klassifizieren“ im Drop-down **⚙ Sortieren & Filtern** sowie „Neu klassifizieren“
+im Schnellmenü und in der Meeting-Ansicht; der Label-Filter in der Liste deckt „nur Label“,
+„alles außer Label“ und „ohne Label“ ab.
 
 ### Bestehende Aufnahme erneut transkribieren
 
@@ -455,7 +485,13 @@ Endpunkte (alle mit API-Schlüssel): `GET /api/jarvis` (Liste), `GET /api/jarvis
 (neuester Job), `POST /api/jarvis/run/{meeting_id}` (manuell auslösen),
 `GET /api/jarvis/audio/latest` und `GET /api/jarvis/audio/{meeting_id}` (mp3). Beide mit
 `?wait=<sek>` (max 300) als Long-Poll: `latest` liefert erst einen Job, der während des
-Wartens neu entstanden ist, sonst 404 nach Timeout.
+Wartens neu entstanden ist, sonst 404 nach Timeout. Zusätzlich `?partial=1`: liefert die
+mp3-Datei sofort, sobald sie existiert — sie wächst während des TTS (Streaming, siehe unten).
+
+**Streaming:** Die TTS-Antwort wird mit `stream=true` gegen `/v1/audio/speech` gerendert
+(SSE-Events `speech.audio.delta`, base64-Chunks werden progressiv in die mp3 geschrieben,
+Fallback auf non-streaming bei Fehler). Der Job-JSON hat währenddessen `status: "streaming"`,
+danach `status: "ok"` mit `streamed: true`. Gemessen: erstes Audio ca. 0,5 s nach TTS-Start.
 
 Rückweg aufs iPhone: `python scripts/create_iphone_play_shortcut.py --endpoint
 https://<mac>.ts.net:8444/api/jarvis/audio/latest --output Jarvis-Antwort-abspielen.shortcut`
