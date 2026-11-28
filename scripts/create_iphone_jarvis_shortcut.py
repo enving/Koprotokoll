@@ -58,6 +58,7 @@ def create_shortcut(transcribe_endpoint: str, audio_endpoint: str, wait_seconds:
                               'WFHTTPBodyType': 'Form', 'WFFormValues': dictionary([
                                   field('file', audio, 5), field('language', text('de')),
                                   field('save_meeting', text('1')), field('num_speakers', text('1')),
+                                  field('jarvis', text('1')),
                                   field('response_format', text('text'))])}),
         action('downloadurl', {'UUID': reply_id, 'WFURL': audio_url, 'WFHTTPMethod': 'GET',
                               'WFHTTPHeaders': dictionary([field('Authorization', headers)])}),

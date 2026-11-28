@@ -165,9 +165,12 @@ def run_meeting(db, meeting_id: int, llm: LLM, settings: Settings, out_dir: Path
     out_dir.mkdir(parents=True, exist_ok=True)
     text = meeting_text(db, meeting_id)
     hit = detect_trigger(text, settings.jarvis_trigger)
-    if not hit:
+    meeting = db.get_meeting(meeting_id)
+    forced = bool(meeting and meeting.get("meta", {}).get("jarvis_force"))
+    if not hit and not forced:
         return {"meeting_id": meeting_id, "status": "no_trigger"}
-    question = question_after(text, settings.jarvis_trigger)
+    # Erzwungen (z. B. eigener Kurzbefehl mit jarvis=1): gesamter Text ist die Frage.
+    question = question_after(text, settings.jarvis_trigger) if hit else text
     context = build_context(settings.jarvis_context_cmd, settings.jarvis_timeout)
     message = build_user_message(question, context)
     answer = command_answer(settings.jarvis_answer_cmd, message, settings.jarvis_timeout)

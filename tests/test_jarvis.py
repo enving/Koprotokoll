@@ -105,6 +105,17 @@ def test_run_meeting_mit_trigger_und_kontext(tmp_path):
     assert db.meeting["meta"]["jarvis"]["status"] == "ok"
 
 
+def test_run_meeting_force_ohne_trigger(tmp_path):
+    s = make_settings(tmp_path, KOPROTOKOLL_JARVIS="1")
+    db = FakeDB([{"text": "Hallo, teste mal, sag irgendwas"}])
+    db.meeting["meta"]["jarvis_force"] = True
+    llm = FakeLLM(s)
+    result = jarvis.run_meeting(db, 9, llm, s, tmp_path / "jarvis")
+    assert result["status"] == "ok"
+    assert result.get("trigger") is None
+    assert result["question"] == "Hallo, teste mal, sag irgendwas"
+
+
 def test_maybe_run_ausgeschaltet(tmp_path):
     s = make_settings(tmp_path, KOPROTOKOLL_JARVIS="0")
     db = FakeDB([{"text": "Hey Jarvis, hallo"}])

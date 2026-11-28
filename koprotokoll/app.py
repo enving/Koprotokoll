@@ -878,7 +878,8 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
     @api.post("/api/meetings", status_code=201)
     def upload(file: UploadFile = File(...), title: str = Form(""), num_speakers: int | None = Form(None),
                language: str | None = Form(None), stop_reason: str | None = Form(None),
-               target: str | None = Form(None), labels: str | None = Form(None)):
+               target: str | None = Form(None), labels: str | None = Form(None),
+               jarvis: str | None = Form(None)):
         name = Path(file.filename or "aufnahme.webm").name
         ext = Path(name).suffix.lower()
         if ext not in ALLOWED_EXT:
@@ -896,7 +897,8 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
                                        num_speakers if num_speakers and num_speakers > 0 else None,
                                        meta={"asr_language": mode, **({"stop_reason": stop_reason} if stop_reason else {}),
                                              **({"target": target, "target_source": "manual"} if target else {}),
-                                             **({"labels": label_list} if label_list else {})})
+                                             **({"labels": label_list} if label_list else {}),
+                                             **({"jarvis_force": True} if (jarvis or "").strip() not in ("", "0", "false") else {})})
         dst = s.media_dir / f"{meeting_id}{ext}"
         with dst.open("wb") as out:
             shutil.copyfileobj(file.file, out)
@@ -1083,7 +1085,7 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
     def openai_transcribe(file: UploadFile = File(...), model: str = Form(""), language: str | None = Form(None),
                           prompt: str = Form(""), response_format: str = Form("json"),
                           temperature: float | None = Form(None), save_meeting: bool = Form(False),
-                          num_speakers: int | None = Form(None)):
+                          num_speakers: int | None = Form(None), jarvis: str | None = Form(None)):
         # model, prompt und temperature bleiben Kompatibilitätsfelder; language wählt den Modus.
         if response_format not in FORMATS:
             raise HTTPException(400, f"Unbekanntes response_format: {response_format} "
@@ -1118,7 +1120,8 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             text = " ".join(w.text for w in words).strip()
             meeting_id = db.create_meeting(title_from_transcript(text), Path(file.filename or "aufnahme").stem,
                                            num_speakers,
-                                           meta={"asr_language": mode, "source": "api-transcription", "asr": info})
+                                           meta={"asr_language": mode, "source": "api-transcription", "asr": info,
+                                                 **({"jarvis_force": True} if (jarvis or "").strip() not in ("", "0", "false") else {})})
             dst = s.media_dir / f"{meeting_id}{ext}"
             dst.write_bytes(raw)
             segments = build_utterances(words, [])
@@ -1129,6 +1132,9 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
                                    diarization=diarization)
             db.update_meeting(meeting_id, audio_path=str(dst), duration=duration,
                               status="done", progress=1.0, error=None)
+            if isinstance(llm, LLM):
+                from . import jarvis
+                jarvis.maybe_run(db, meeting_id, llm, s, s.data_dir / "jarvis")
             events.emit("meeting.completed", meeting_payload(db.get_meeting(meeting_id)))
         body, mime = render(words, duration, response_format, None)
         headers = {"X-Koprotokoll-ASR-Model": info["model"], "X-Koprotokoll-ASR-Mode": mode,
