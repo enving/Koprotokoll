@@ -453,7 +453,9 @@ Antwortlauf ohne Werkzeugaufrufe, TTS oder Zugriff auf persönliche Wissensquell
 
 Endpunkte (alle mit API-Schlüssel): `GET /api/jarvis` (Liste), `GET /api/jarvis/latest`
 (neuester Job), `POST /api/jarvis/run/{meeting_id}` (manuell auslösen),
-`GET /api/jarvis/audio/latest` und `GET /api/jarvis/audio/{meeting_id}` (mp3).
+`GET /api/jarvis/audio/latest` und `GET /api/jarvis/audio/{meeting_id}` (mp3). Beide mit
+`?wait=<sek>` (max 300) als Long-Poll: `latest` liefert erst einen Job, der während des
+Wartens neu entstanden ist, sonst 404 nach Timeout.
 
 Rückweg aufs iPhone: `python scripts/create_iphone_play_shortcut.py --endpoint
 https://<mac>.ts.net:8444/api/jarvis/audio/latest --output Jarvis-Antwort-abspielen.shortcut`
