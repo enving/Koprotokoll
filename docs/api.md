@@ -423,6 +423,22 @@ Das Antwort-LLM ist der bereits konfigurierte Anbieter (`llm_base_url`/`llm_mode
 `llm_api_key`) — lokal default Ollama, extern nur mit bestehender Bestätigung
 (`llm_external_confirmed`). Nichts setzt eine Cloud voraus.
 
+Mit `KOPROTOKOLL_JARVIS_ANSWER_CMD` lässt sich stattdessen ein lokaler Harness
+anschließen (Standard: leer). Das Kommando hat Vorrang vor dem Antwort-LLM. Es bekommt
+dieselbe UTF-8-Textnachricht auf stdin: `Frage: …`, mit Zusatzkontext davor
+`Kontext (lokaler Wissensstand):\n…\n\n`. stdout enthält ausschließlich den Antworttext;
+Diagnosen gehören auf stderr. CLI-spezifische Adapter können dieses Format übersetzen.
+Argumente werden mit `shlex.split` zerlegt, ohne Shell; Pipes und Umleitungen brauchen
+ein lokal hinterlegtes Wrapper-Skript. Das Kommando stammt nur aus der lokalen
+Konfiguration, niemals aus API-Anfragen oder Transkripttext.
+
+Der Aufruf wartet bis zum Exit, begrenzt durch `KOPROTOKOLL_JARVIS_TIMEOUT` (Sekunden).
+Bei Fehler, Timeout oder leerer Antwort greift der bisherige LLM-Pfad mit derselben
+Frage und demselben Kontext. Der automatische Hook bleibt im bestehenden Pipeline-Thread;
+Streaming und ein zusätzlicher Worker sind nicht Bestandteil dieser Erweiterung.
+TTS verwendet weiterhin den konfigurierten Audio-Endpunkt. Welche lokalen Quellen und
+Werkzeuge der Harness verwenden darf, legt dessen lokale Konfiguration fest.
+
 Endpunkte (alle mit API-Schlüssel): `GET /api/jarvis` (Liste), `GET /api/jarvis/latest`
 (neuester Job), `POST /api/jarvis/run/{meeting_id}` (manuell auslösen),
 `GET /api/jarvis/audio/latest` und `GET /api/jarvis/audio/{meeting_id}` (mp3).

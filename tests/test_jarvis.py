@@ -132,3 +132,61 @@ def test_latest_job(tmp_path):
     (out / "2.json").write_text(json.dumps({"meeting_id": 2, "ts": 2}))
     assert jarvis.latest_job(out)["meeting_id"] == 2
     assert [j["meeting_id"] for j in jarvis.list_jobs(out)] == [1, 2]
+
+
+def test_answer_cmd_setting(tmp_path, monkeypatch):
+    monkeypatch.delenv("KOPROTOKOLL_JARVIS_ANSWER_CMD", raising=False)
+    assert make_settings(tmp_path).jarvis_answer_cmd == ""
+    assert make_settings(tmp_path, KOPROTOKOLL_JARVIS_ANSWER_CMD="agent --stdin").jarvis_answer_cmd == "agent --stdin"
+
+
+def test_harness_vorrang_und_stdin(tmp_path, monkeypatch):
+    import subprocess
+    s = make_settings(tmp_path, KOPROTOKOLL_JARVIS_ANSWER_CMD='agent "zwei Worte"')
+    monkeypatch.setattr(jarvis, "build_context", lambda *args: "Lokaler Kontext")
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append((args, kwargs))
+        return subprocess.CompletedProcess(args, 0, "  Harness-Antwort\n", "")
+
+    monkeypatch.setattr(jarvis.subprocess, "run", run)
+    llm = FakeLLM(s)
+    db = FakeDB([{"text": "Hey Jarvis, was bedeutet $(echo test)?"}])
+    result = jarvis.run_meeting(db, 8, llm, s, tmp_path / "jarvis")
+    assert result["answer"] == "Harness-Antwort"
+    assert not llm.calls
+    args, kwargs = calls[0]
+    assert args == ["agent", "zwei Worte"]
+    assert kwargs["input"] == jarvis.build_user_message(result["question"], "Lokaler Kontext")
+    assert kwargs["timeout"] == s.jarvis_timeout
+    assert kwargs.get("shell", False) is False
+    assert kwargs["encoding"] == "utf-8"
+    assert json.loads((tmp_path / "jarvis/8.json").read_text())["answer"] == "Harness-Antwort"
+    assert db.meeting["meta"]["jarvis"]["answer"] == "Harness-Antwort"
+
+
+@pytest.mark.parametrize("failure", ["empty", "exit", "timeout", "missing", "quotes", "encoding"])
+def test_harness_fallback(tmp_path, monkeypatch, caplog, failure):
+    import subprocess
+    s = make_settings(tmp_path, KOPROTOKOLL_JARVIS_ANSWER_CMD="agent SECRET")
+    monkeypatch.setattr(jarvis, "build_context", lambda *args: "Kontext")
+
+    def run(args, **kwargs):
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired("SECRET", kwargs["timeout"], stderr="SECRET")
+        if failure == "missing":
+            raise OSError("SECRET")
+        if failure == "encoding":
+            raise UnicodeError("SECRET")
+        return subprocess.CompletedProcess(args, 1 if failure == "exit" else 0,
+                                           "SECRET" if failure == "exit" else " \n", "SECRET")
+
+    if failure == "quotes":
+        s.jarvis_answer_cmd = 'agent "SECRET'
+    monkeypatch.setattr(jarvis.subprocess, "run", run)
+    llm = FakeLLM(s)
+    result = jarvis.run_meeting(FakeDB([{"text": "Jarvis, Frage?"}]), 9, llm, s, tmp_path / "jarvis")
+    assert result["answer"] == "Testantwort"
+    assert llm.calls == [(jarvis.SYSTEM_PROMPT, jarvis.build_user_message("Frage?", "Kontext"))]
+    assert "SECRET" not in caplog.text

@@ -82,6 +82,7 @@ class Settings:
     # Optionaler Assistent-Hook (jarvis): aus per Default, damit nichts eine Cloud voraussetzt.
     jarvis_enabled: bool = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS", "0") != "0")
     jarvis_trigger: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TRIGGER", "jarvis"))
+    jarvis_answer_cmd: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_ANSWER_CMD", ""))
     jarvis_context_cmd: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_CONTEXT_CMD", ""))
     jarvis_voice_id: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_VOICE_ID", ""))
     jarvis_ref_audio: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_REF_AUDIO", ""))

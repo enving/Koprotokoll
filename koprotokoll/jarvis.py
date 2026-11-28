@@ -1,5 +1,5 @@
 """Optionaler Assistent-Hook („Jarvis“): Triggerwort im Transkript erkennen, Frage an das
-konfigurierte LLM (Standard: lokal) beantworten, optional per TTS vorlesen.
+lokalen Harness oder das konfigurierte LLM beantworten, optional per TTS vorlesen.
 
 Aus per Default (KOPROTOKOLL_JARVIS=0): kein Feature setzt eine Cloud voraus. Antwort-LLM ist
 der bereits konfigurierte Anbieter (llm_base_url/llm_model/llm_api_key, lokal default Ollama);
@@ -71,6 +71,24 @@ def build_user_message(question: str, context: str) -> str:
     return f"Frage: {question}"
 
 
+def command_answer(cmd: str, message: str, timeout: float) -> str:
+    """Lokal konfigurierten Harness ohne Shell aufrufen; Fehler erlauben den LLM-Rückfall."""
+    if not cmd.strip():
+        return ""
+    try:
+        result = subprocess.run(
+            shlex.split(cmd), input=message, capture_output=True, text=True,
+            encoding="utf-8", timeout=timeout, check=False,
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
+        pass
+    # Weder Kommando noch stderr/Exception ausgeben: Sie könnten Schlüssel enthalten.
+    log.warning("jarvis: Antwort-Kommando fehlgeschlagen; verwende Sprachmodell")
+    return ""
+
+
 def build_tts_body(answer: str, settings: Settings, ref_audio_b64: str | None) -> dict:
     """TTS-Request-Body: gespeicherte Stimme (voice) oder lokales Referenz-Audio (ref_audio)."""
     if not settings.jarvis_voice_id and not ref_audio_b64:
@@ -115,7 +133,10 @@ def run_meeting(db, meeting_id: int, llm: LLM, settings: Settings, out_dir: Path
         return {"meeting_id": meeting_id, "status": "no_trigger"}
     question = question_after(text, settings.jarvis_trigger)
     context = build_context(settings.jarvis_context_cmd, settings.jarvis_timeout)
-    answer = llm.chat(SYSTEM_PROMPT, build_user_message(question, context))
+    message = build_user_message(question, context)
+    answer = command_answer(settings.jarvis_answer_cmd, message, settings.jarvis_timeout)
+    if not answer:
+        answer = llm.chat(SYSTEM_PROMPT, message)
     result = {
         "meeting_id": meeting_id,
         "status": "ok",
