@@ -42,6 +42,11 @@
             <option value="error">Nur Fehler</option>
           </select>
         </label>
+        <label for="filter-label">Label
+          <select id="filter-label"></select>
+        </label>
+        <button id="classify-all" type="button"
+                title="Alle fertigen Meetings neu klassifizieren; bestehende Labels werden nur ergänzt">Alle neu klassifizieren</button>
       </div>
     </details>
     <div id="bot-live"></div>
@@ -192,6 +197,8 @@
             <option value="srt">Untertitel (.srt)</option>
             <option value="json">JSON</option>
           </select>
+          <button id="m-classify" type="button"
+                  title="Meeting neu klassifizieren (Label ergänzen; lokal, ohne LLM-Modell ggf. Heuristik)">Neu klassifizieren</button>
           <button id="m-delete" class="danger" title="Meeting löschen">Löschen</button>
         </div>
       </header>

@@ -7,7 +7,7 @@ const STATUS = {
 };
 const COLORS = ["--s1", "--s2", "--s3", "--s4", "--s5", "--s6"];
 
-const state = { meetings: [], bots: [], current: null, segEls: [], pollTimer: null, selected: new Set() };
+const state = { meetings: [], bots: [], current: null, segEls: [], pollTimer: null, selected: new Set(), labelSet: null };
 // Erklaerung, die am Meeting-Ergebnis und in den Einstellungen steht, wenn die Heuristik lief.
 const LLM_HINT = "Diese Zusammenfassung wurde mit Regeln erstellt (ohne Sprachmodell). Ein lokales Sprachmodell schreibt Übersicht, Entscheidungen und Aufgaben – es läuft auf diesem Rechner, ca. 5 GB.";
 const ACTIVE_BOT = ["scheduled", "joining", "waiting_admit", "recording", "stopping"];
@@ -101,6 +101,10 @@ function tsLink(sec, label) {
 // --------------------------------------------------------- Meeting-Liste
 async function loadMeetings() {
   state.meetings = await api("/api/meetings");
+  if (!state.labelSet) {
+    try { state.labelSet = await api("/api/labels"); } catch { state.labelSet = null; }
+  }
+  renderLabelFilter();
   renderList();
   await loadBots();
   schedulePoll();
@@ -111,8 +115,9 @@ async function loadMeetings() {
 function listPrefs() {
   try {
     return { sort: localStorage.getItem("koprotokoll-sort") || "new",
-             filter: localStorage.getItem("koprotokoll-filter") || "all" };
-  } catch { return { sort: "new", filter: "all" }; }
+             filter: localStorage.getItem("koprotokoll-filter") || "all",
+             label: localStorage.getItem("koprotokoll-filter-label") || "" };
+  } catch { return { sort: "new", filter: "all", label: "" }; }
 }
 
 try {
@@ -127,6 +132,52 @@ $("#filter-status").addEventListener("change", (e) => {
   try { localStorage.setItem("koprotokoll-filter", e.target.value); } catch { /* optional */ }
   renderList();
 });
+$("#filter-label").addEventListener("change", (e) => {
+  try { localStorage.setItem("koprotokoll-filter-label", e.target.value); } catch { /* optional */ }
+  renderList();
+});
+
+// Label-Filter-Optionen: alle Labels des aktiven Sets plus die im Bestand vergebenen.
+// Werte: "" = alle, "none" = ohne Label, "name" = nur dieses Label, "!name" = alles außer.
+function renderLabelFilter() {
+  const sel = $("#filter-label");
+  if (!sel) return;
+  const pref = listPrefs().label;
+  const names = new Set((state.labelSet?.labels || []).map((l) => l.name));
+  for (const m of state.meetings) for (const l of m.labels || []) names.add(l);
+  const opts = [h("option", { value: "" }, "Alle Labels"),
+                h("option", { value: "none" }, "Ohne Label")];
+  for (const n of [...names].sort((a, b) => a.localeCompare(b, "de"))) {
+    opts.push(h("option", { value: n }, `Nur „${n}“`));
+    opts.push(h("option", { value: "!" + n }, `Alles außer „${n}“`));
+  }
+  sel.replaceChildren(...opts);
+  sel.value = [...sel.options].some((o) => o.value === pref) ? pref : "";
+}
+
+function labelMatches(m, lf) {
+  const labels = m.labels || [];
+  if (!lf) return true;
+  if (lf === "none") return labels.length === 0;
+  if (lf.startsWith("!")) return !labels.includes(lf.slice(1));
+  return labels.includes(lf);
+}
+
+async function classifyMeeting(id) {
+  const r = await api(`/api/meetings/${id}/classify`, jsonOpts("POST", {}));
+  toast(r.labels?.length ? `Labels: ${r.labels.join(", ")}` : "Keine Labels über der Schwelle.");
+  await loadMeetings();
+  if (state.current?.id === id) await openMeeting(id);
+}
+
+$("#classify-all").addEventListener("click", async () => {
+  const r = await api("/api/meetings/classify-all", jsonOpts("POST", { only_unlabeled: false }));
+  toast(`${r.classified} Meetings neu klassifiziert, ${r.skipped} übersprungen.`);
+  await loadMeetings();
+});
+$("#m-classify").addEventListener("click", () => {
+  if (state.current) classifyMeeting(state.current.id);
+});
 
 function normText(s) {
   return (s || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
@@ -140,11 +191,11 @@ function previewOf(m) {
 }
 
 function visibleMeetings() {
-  const { sort, filter } = listPrefs();
+  const { sort, filter, label } = listPrefs();
   const view = state.meetings.filter((m) =>
-    filter === "all" ? true
+    (filter === "all" ? true
       : filter === "processing" ? !["done", "error"].includes(m.status)
-      : m.status === filter);
+      : m.status === filter) && labelMatches(m, label));
   const by = {
     new: (a, b) => b.created_at - a.created_at,
     old: (a, b) => a.created_at - b.created_at,
@@ -194,6 +245,7 @@ function renderList() {
         h("div", { class: "t" }, m.title),
         preview ? h("div", { class: "p", title: m.preview }, `„${preview}“`) : null,
         h("div", { class: "s" },
+          ...(m.labels || []).map((l) => h("span", { class: "chip" }, l)),
           m.target ? h("span", { class: "chip", title: `Ziel: ${m.target}` }, m.target) : null,
           h("span", { class: "s-date" }, `${dateFull} · `),
           h("span", { class: "s-info" }, info))),
@@ -319,6 +371,7 @@ function openItemMenu(m, x, y, itemEl) {
     }, { disabled: m.status !== "done" || null }),
     entry("Transkript als Textdatei speichern",
       () => { window.location = withKey(`/api/meetings/${m.id}/export?format=txt`); }),
+    entry("Neu klassifizieren", () => classifyMeeting(m.id), { disabled: !["done", "error"].includes(m.status) || null }),
     h("div", { class: "ctx-sep" }),
     entry(state.selected.has(m.id) ? "Markierung aufheben" : "Zum Sammellöschen markieren",
       () => toggleSelect(m.id, itemEl)),
@@ -437,6 +490,8 @@ async function openMeeting(id, { keepTab = false, seekTo = null } = {}) {
     ? `Eigene Stimme erkannt (${Math.round((own.share || 0) * 100)} % Redeanteil) – als „Ich“ zusammengefasst`
     : own?.status === "single" ? "Nur eine Stimme erkannt – als „Ich“ übernommen" : null;
   $("#m-meta").textContent = [created, m.duration ? fmt(m.duration) : null,
+    m.labels?.length ? `Labels: ${m.labels.join(", ")}` : null,
+    m.meta?.classification ? `Klassifikation: ${m.meta.classification.engine}` : null,
     m.meta?.target ? `Ziel: ${m.meta.target}${m.meta?.target_source === "voice" ? " (am Anfang angesagt)" : ""}` : null,
     Object.keys(m.speakers).length ? `${Object.keys(m.speakers).length} Sprecher` : null,
     m.meta?.asr_language ? `Transkriptionsmodus: ${LANGUAGE_LABELS[m.meta.asr_language] || m.meta.asr_language}` : null,
@@ -451,6 +506,7 @@ async function openMeeting(id, { keepTab = false, seekTo = null } = {}) {
   }
   $("#t-retranscribe").disabled = !["done", "error"].includes(m.status);
   $("#t-language").disabled = !["done", "error"].includes(m.status);
+  $("#m-classify").disabled = !["done", "error"].includes(m.status);
   $("#m-progress").hidden = done;
   if (!done) {
     $("#m-progress-bar").style.transform = `scaleX(${Math.max(0, Math.min(1, m.progress))})`;
