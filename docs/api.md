@@ -503,3 +503,7 @@ https://<mac>.ts.net:8444/v1/audio/transcriptions --audio-endpoint
 https://<mac>.ts.net:8444/api/jarvis/audio/latest --wait-seconds 240` — Aufnahme, Upload, dann long-poll auf die Audio-Antwort
 (`?wait=240`), dann automatisch anhören. Ohne Antippen via Siri: Kurzbefehl öffnen →
 Teilen → „Zu Siri hinzufügen" → Phrase z. B. „Hey Siri, Jarvis“.
+
+Hinweis Audio-Format: TTS rendert default **wav** (`KOPROTOKOLL_JARVIS_TTS_FORMAT`), weil
+Mistral-mp3 ohne Xing/ID3-Header von iOS „Sound abspielen“ nicht zuverlässig abgespielt wird;
+wav hat immer einen sauberen Header (ffprobe liest die Dauer sauber).
