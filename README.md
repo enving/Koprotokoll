@@ -84,6 +84,7 @@ Kanzleien, Behörden oder einfach vertrauliche Team-Meetings ist das oft ein No-
 - Transkription mit **NVIDIA Parakeet** (25 Sprachen inkl. Deutsch), läuft auf der CPU
 - **Sprechererkennung** mit umbenennbaren Sprechern und Redeanteilen
 - **Zusammenfassung**, Stichwörter, Gliederung, **Action Items**, Entscheidungen, offene Fragen
+- **Klassifikation** mit konfigurierbaren Labels (JSON): neue Meetings automatisch, bestehende per Backfill („Alle neu klassifizieren“), **Label-Filter** in der Liste und in der API
 - **„Frag das Meeting“** – Fragen in natürlicher Sprache
 
 </td>
