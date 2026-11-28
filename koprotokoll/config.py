@@ -87,6 +87,9 @@ class Settings:
     jarvis_voice_id: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_VOICE_ID", ""))
     jarvis_ref_audio: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_REF_AUDIO", ""))
     jarvis_tts_model: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TTS_MODEL", "voxtral-mini-tts-latest"))
+    # wav statt mp3: Mistral liefert mp3 ohne Xing/ID3-Header — iOS „Sound abspielen“ spielt
+    # solche Dateien nicht zuverlässig ab; wav hat immer einen sauberen Header.
+    jarvis_tts_format: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TTS_FORMAT", "wav"))
     jarvis_timeout: float = field(default_factory=lambda: float(_env("KOPROTOKOLL_JARVIS_TIMEOUT", "120")))
 
     # Google-Integration (Kalender + Gmail) – OAuth-Client aus der Google Cloud Console.

@@ -738,7 +738,8 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         while True:
             job = jarvis.latest_job(s.data_dir / "jarvis")
             if job and job.get("audio") and (partial or job.get("ts", 0) >= t0 - 2):
-                return FileResponse(s.data_dir / "jarvis" / job["audio"], media_type="audio/mpeg")
+                mt = "audio/wav" if job["audio"].endswith(".wav") else "audio/mpeg"
+                return FileResponse(s.data_dir / "jarvis" / job["audio"], media_type=mt)
             if _time.time() >= deadline:
                 raise HTTPException(404, "Noch keine neue Audio-Antwort")
             _time.sleep(2)
@@ -753,7 +754,8 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         while True:
             job = next((j for j in jarvis.list_jobs(s.data_dir / "jarvis") if j.get("meeting_id") == meeting_id), None)
             if job and job.get("audio") and (partial or job.get("status") == "ok"):
-                return FileResponse(s.data_dir / "jarvis" / job["audio"], media_type="audio/mpeg")
+                mt = "audio/wav" if job["audio"].endswith(".wav") else "audio/mpeg"
+                return FileResponse(s.data_dir / "jarvis" / job["audio"], media_type=mt)
             if _time.time() >= deadline:
                 raise HTTPException(404, "Keine Audio-Antwort für dieses Meeting")
             _time.sleep(2)

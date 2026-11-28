@@ -93,7 +93,8 @@ def build_tts_body(answer: str, settings: Settings, ref_audio_b64: str | None) -
     """TTS-Request-Body: gespeicherte Stimme (voice) oder lokales Referenz-Audio (ref_audio)."""
     if not settings.jarvis_voice_id and not ref_audio_b64:
         raise ValueError("weder jarvis_voice_id noch jarvis_ref_audio gesetzt")
-    body = {"model": settings.jarvis_tts_model, "input": answer, "response_format": "mp3"}
+    body = {"model": settings.jarvis_tts_model, "input": answer,
+            "response_format": settings.jarvis_tts_format}
     if settings.jarvis_voice_id:
         body["voice"] = settings.jarvis_voice_id
     else:
@@ -186,7 +187,8 @@ def run_meeting(db, meeting_id: int, llm: LLM, settings: Settings, out_dir: Path
         "ts": time.time(),
     }
     if settings.jarvis_voice_id or settings.jarvis_ref_audio:
-        mp3 = out_dir / f"{meeting_id}.mp3"
+        ext = settings.jarvis_tts_format if settings.jarvis_tts_format in ("mp3", "wav") else "wav"
+        mp3 = out_dir / f"{meeting_id}.{ext}"
         result["audio"] = mp3.name
         result["status"] = "streaming"
         # JSON vor dem TTS schreiben, damit partial-Abrufe die wachsende Datei sofort liefern.

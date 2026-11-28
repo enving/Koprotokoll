@@ -125,7 +125,7 @@ def test_maybe_run_ausgeschaltet(tmp_path):
 def test_build_tts_body():
     s = make_settings(Path("/tmp"), KOPROTOKOLL_JARVIS_VOICE_ID="v123")
     b = jarvis.build_tts_body("Hallo", s, None)
-    assert b["voice"] == "v123" and "ref_audio" not in b and b["response_format"] == "mp3"
+    assert b["voice"] == "v123" and "ref_audio" not in b and b["response_format"] == "wav"  # Default wav (iOS playsound)
     s2 = make_settings(Path("/tmp"))
     b2 = jarvis.build_tts_body("Hallo", s2, "QkFTRTY0")
     assert b2["ref_audio"] == "QkFTRTY0" and "voice" not in b2
