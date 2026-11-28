@@ -408,7 +408,7 @@ Transkript ein Triggerwort enthält (default `jarvis`, auch `hey jarvis`), wird 
 nach dem Triggerwort an das konfigurierte Sprachmodell geschickt und das Ergebnis unter
 `data/jarvis/<meeting_id>.json` abgelegt (plus `meta.jarvis` am Meeting). Mit
 `KOPROTOKOLL_JARVIS_VOICE_ID` wird die Antwort zusätzlich per TTS (`/audio/speech`,
-Modell `KOPROTOKOLL_JARVIS_TTS_MODEL`, default `voxtral-small-latest`) als
+Modell `KOPROTOKOLL_JARVIS_TTS_MODEL`, default `voxtral-mini-tts-latest`) als
 `data/jarvis/<meeting_id>.mp3` gerendert.
 
 Umgebungsvariablen: `KOPROTOKOLL_JARVIS` (0/1), `KOPROTOKOLL_JARVIS_TRIGGER`,
