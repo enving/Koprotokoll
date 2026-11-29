@@ -753,15 +753,17 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
     @api.get("/api/jarvis/config", tags=["jarvis"])
     def jarvis_config():
         """Anruf-Konfiguration ohne Schlüsselmaterial: Stimme, Kontext, Startverzeichnis."""
-        if s.jarvis_ref_audio:
-            voice = {"type": "ref_audio", "file": s.jarvis_ref_audio}
-        elif s.jarvis_voice_id:
+        # gleiche Priorität wie build_tts_body: voice_id gewinnt vor ref_audio
+        if s.jarvis_voice_id:
             voice = {"type": "voice_id", "id": s.jarvis_voice_id}
+        elif s.jarvis_ref_audio:
+            voice = {"type": "ref_audio", "file": s.jarvis_ref_audio}
         else:
             voice = {"type": "none"}
         return {"workdir": s.jarvis_workdir,
                 "context_cmd_set": bool(s.jarvis_context_cmd),
                 "answer_cmd_set": bool(s.jarvis_answer_cmd),
+                "tts_model": s.jarvis_tts_model,
                 "voice": voice}
 
     @api.post("/api/jarvis/settings", tags=["jarvis"])

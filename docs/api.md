@@ -438,7 +438,7 @@ Transkript ein Triggerwort enthält (default `jarvis`, auch `hey jarvis`), wird 
 nach dem Triggerwort an das konfigurierte Sprachmodell geschickt und das Ergebnis unter
 `data/jarvis/<meeting_id>.json` abgelegt (plus `meta.jarvis` am Meeting). Mit
 `KOPROTOKOLL_JARVIS_VOICE_ID` wird die Antwort zusätzlich per TTS (`/audio/speech`,
-Modell `KOPROTOKOLL_JARVIS_TTS_MODEL`, default `voxtral-mini-tts-latest`) als
+Modell `KOPROTOKOLL_JARVIS_TTS_MODEL`, default `voxtral-mini-tts-3-0`) als
 `data/jarvis/<meeting_id>.mp3` gerendert.
 
 Umgebungsvariablen: `KOPROTOKOLL_JARVIS` (0/1), `KOPROTOKOLL_JARVIS_TRIGGER`,
@@ -446,7 +446,7 @@ Umgebungsvariablen: `KOPROTOKOLL_JARVIS` (0/1), `KOPROTOKOLL_JARVIS_TRIGGER`,
 Wissensgraph-CLI; Ausgabe landet im Prompt), `KOPROTOKOLL_JARVIS_VOICE_ID` (gespeicherte
 geklonte Stimme), `KOPROTOKOLL_JARVIS_REF_AUDIO` (lokaler Pfad zu einem Referenz-WAV;
 Voice-Cloning on the fly, Datei wird nie committet), `KOPROTOKOLL_JARVIS_TTS_MODEL`
-(default `voxtral-mini-tts-latest`), `KOPROTOKOLL_JARVIS_TIMEOUT`. TTS braucht eins von
+(default `voxtral-mini-tts-3-0`), `KOPROTOKOLL_JARVIS_TIMEOUT`. TTS braucht eins von
 beiden: `voice` oder `ref_audio`.
 
 Realtime-Streaming (beide Schalter **default aus** — kein Cloud-Zwang per Default):
@@ -561,7 +561,9 @@ workdir setzen über `POST /api/jarvis/settings` (`{"workdir": "/pfad/zum/repo"}
 klingt `KOPROTOKOLL_JARVIS_VOICE_ID` (voreingestellte Stimme). Eigene Stimme: eine WAV mit
 eigener Sprache als ref_audio eintragen (z. B. `data/anfang-16-verstaerkt.wav`) und im
 Datenordner lassen — Ablage in `/tmp` überlebt keinen Neustart. Endpunkt ist
-`POST {llm_base_url}/audio/speech` (bei Mistral nur `voxtral-mini-tts-latest` verfügbar).
+`POST {llm_base_url}/audio/speech` (bei Mistral TTS-Modelle `voxtral-mini-tts-3-0`/`-3`;
+`voxtral-mini-tts-latest` kann keine voice-Profile, nur ref_audio). Gespeicherte Klonstimmen
+listing: `GET {llm_base_url}/audio/voices` (Stimme per `id`, nicht per Name).
 **Audio-Kette fürs Telefon:** Voxtral liefert ~-26 LUFS — zu leise für Telefonlautsprecher.
 Jeder Antwortsatz wird serverseitig per ffmpeg auf -14 LUFS normalisiert (highpass 100 Hz,
 Limiter), im Browser läuft die Wiedergabe über ein Audio-Element (iOS Safari; decodeAudioData

@@ -65,9 +65,10 @@ SYSTEM_PROMPT = (
 
 # Live-Anruf (Telefonat): Die Antwort wird vorgelesen — deshalb reiner Fließtext ohne Markdown.
 SPEAK_PROMPT = (
-    "Du sprichst gerade live mit Tristan am Telefon. Antworte spoken-tauglich: nur kurze Sätze, "
-    "reiner Fließtext, keine Markdown-Formatierung (keine **, *, -, #, Klammern, Links), "
-    "keine Aufzählungen oder Tabellen — nur das, was man gut vorlesen kann."
+    "Du sprichst gerade live mit Tristan am Telefon. Antworte auf Deutsch (Tristans Sprache) "
+    "und spoken-tauglich: nur kurze Sätze, reiner Fließtext, keine Markdown-Formatierung "
+    "(keine **, *, -, #, Klammern, Links), keine Aufzählungen oder Tabellen — nur das, was "
+    "man gut vorlesen kann."
 )
 
 

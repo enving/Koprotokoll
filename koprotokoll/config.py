@@ -88,7 +88,9 @@ class Settings:
     jarvis_workdir: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_WORKDIR", ""))
     jarvis_voice_id: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_VOICE_ID", ""))
     jarvis_ref_audio: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_REF_AUDIO", ""))
-    jarvis_tts_model: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TTS_MODEL", "voxtral-mini-tts-latest"))
+    # 3-0 ist das erste Mini-TTS, das voice-Profile (gespeicherte Klonstimmen per voice_id)
+    # annimmt; das alte mini-tts-latest lehnt voice_id mit 400 ab. ref_audio geht bei beiden.
+    jarvis_tts_model: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TTS_MODEL", "voxtral-mini-tts-3-0"))
     # wav statt mp3: Mistral liefert mp3 ohne Xing/ID3-Header — iOS „Sound abspielen“ spielt
     # solche Dateien nicht zuverlässig ab; wav hat immer einen sauberen Header.
     jarvis_tts_format: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TTS_FORMAT", "wav"))
