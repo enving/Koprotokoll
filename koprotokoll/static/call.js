@@ -35,8 +35,7 @@ let segment = [];              // aktueller Wortmelde-Puffer
 let loudRun = 0;               // Blöcke in Folge über der Start-Schwelle
 let quietSince = 0;            // Zeitstempel des letzten lauteren Blocks
 let turnStarted = 0;
-let speakAbort = null;         // AbortController des laufenden Antwortstroms
-let sources = [];              // laufende Wiedergaben (für Barge-in)
+let speakAbort = null;         // Abbruch für Antwortstrom und Wiedergabe
 let history = [];              // letzte Wortmeldungen für Rückfragen
 let wakeLock = null;
 let ready = false;
@@ -217,10 +216,7 @@ async function finishTurn() {
 
 // ---------------------------------------------------------------- Antwortstrom
 function stopSpeaking(bargeIn) {
-  if (speakAbort) speakAbort.abort();
-  speakAbort = null;
-  for (const s of sources) { try { s.stop(); } catch { /* schon zu Ende */ } }
-  sources = [];
+  speakAbort?.abort();
   if (bargeIn) setStatus("Hört zu …");
 }
 
@@ -229,19 +225,26 @@ function cleanText(s) {
   return s.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_`#>~[\]()]/g, "").replace(/\s+/g, " ").trim();
 }
 
-async function playSentence(b64) {
+async function playSentence(b64, signal) {
   const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   // iOS Safari: Audio-Element mit Blob-URL statt decodeAudioData — das lieferte „Load failed“.
   const url = URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
   const el = new Audio(url);
-  sources.push({ stop: () => { try { el.pause(); el.currentTime = 0; } catch { /* egal */ } } });
+  let stopPlayback;
   try {
     await new Promise((resolve, reject) => {
       el.onended = resolve;
       el.onerror = () => reject(new Error("Audio nicht ladbar"));
+      stopPlayback = () => {
+        el.pause();
+        resolve();
+      };
+      signal.addEventListener("abort", stopPlayback, { once: true });
       el.play().catch(reject);
     });
   } finally {
+    signal.removeEventListener("abort", stopPlayback);
+    el.onended = el.onerror = null;
     URL.revokeObjectURL(url);
   }
 }
@@ -250,10 +253,14 @@ async function answerTurn(wav) {
   const form = new FormData();
   form.append("file", new Blob([wav], { type: "audio/wav" }), "meldung.wav");
   form.append("history", JSON.stringify(history.slice(-6)));
-  speakAbort = new AbortController();
+  speakAbort?.abort();
+  const reply = new AbortController();
+  speakAbort = reply;
+  const { signal } = reply;
   let question = null, answerEl = null, audioFailed = false;
   try {
-    const res = await api("/api/jarvis/call", { method: "POST", body: form, signal: speakAbort.signal });
+    const res = await api("/api/jarvis/call", { method: "POST", body: form, signal });
+    if (signal.aborted) return;
     if (res.status === 401) { state = "listen"; askKey(); return; }
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
@@ -262,12 +269,12 @@ async function answerTurn(wav) {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
-    for (;;) {
+    while (!signal.aborted) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done || signal.aborted) break;
       buffer += decoder.decode(value, { stream: true });
       let cut;
-      while ((cut = buffer.indexOf("\n\n")) >= 0) {
+      while (!signal.aborted && (cut = buffer.indexOf("\n\n")) >= 0) {
         const chunkEvent = buffer.slice(0, cut);
         buffer = buffer.slice(cut + 2);
         const line = chunkEvent.split("\n").find((l) => l.startsWith("data:"));
@@ -277,33 +284,46 @@ async function answerTurn(wav) {
         else if (ev.type === "ack") {
           // Sofortiges Lebenszeichen ("Einen Moment …") — eigene Blase, landet nicht im Verlauf.
           say("jarvis", cleanText(ev.text), "Jarvis");
-          state = "speak"; setStatus("Spricht …");
         }
         else if (ev.type === "text") {
-          if (!answerEl) { answerEl = say("jarvis", "", "Jarvis"); state = "speak"; setStatus("Spricht …"); }
+          if (!answerEl) answerEl = say("jarvis", "", "Jarvis");
           answerEl.textContent += cleanText(ev.text);
           transcript.scrollTop = transcript.scrollHeight;
         } else if (ev.type === "audio") {
-          try { await playSentence(ev.b64); }
-          catch { if (!audioFailed) { audioFailed = true; notice("Ein Audio-Satz konnte nicht abgespielt werden.", true); } }
+          state = "speak";
+          setStatus("Spricht …");
+          try { await playSentence(ev.b64, signal); }
+          catch {
+            if (!signal.aborted && !audioFailed) {
+              audioFailed = true;
+              notice("Ein Audio-Satz konnte nicht abgespielt werden.", true);
+            }
+          }
+          if (!signal.aborted) {
+            state = "think";
+            setStatus("Überlegt …");
+          }
         }
         else if (ev.type === "warning") notice(ev.message);
         else if (ev.type === "error") throw new Error(ev.message);
       }
     }
-    if (question && answerEl) history.push({ question, answer: answerEl.textContent });
-    history = history.slice(-6);
+    if (!signal.aborted && question && answerEl) {
+      history.push({ question, answer: answerEl.textContent });
+      history = history.slice(-6);
+    }
   } catch (err) {
-    if (err.name === "AbortError") return; // Barge-in oder Auflegen
+    if (signal.aborted || err.name === "AbortError") return; // Barge-in oder Auflegen
     notice(err.message || "Jarvis konnte diese Wortmeldung nicht beantworten.", true);
   } finally {
-    // Nur aus Warte-/Sprechphase zurücksetzen — Barge-in (capture) und Auflegen (off)
-    // dürfen nicht überschrieben werden (29.11.: Unterbrechen ging nicht, App-Wechsel
-    // spielte im Hintergrund weiter).
-    if (state === "think" || state === "speak") {
-      state = "listen";
-      callBtn.classList.remove("listening");
-      setStatus(ready ? "Bereit — sprich einfach" : "Bereit");
+    // Ein alter Strom darf weder eine neue Antwort noch Aufnahme oder Auflegen überschreiben.
+    if (speakAbort === reply) {
+      speakAbort = null;
+      if (state === "think" || state === "speak") {
+        state = "listen";
+        callBtn.classList.remove("listening");
+        setStatus(ready ? "Bereit — sprich einfach" : "Bereit");
+      }
     }
   }
 }

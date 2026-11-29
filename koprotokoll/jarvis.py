@@ -124,12 +124,20 @@ def command_answer(cmd: str, message: str, timeout: float, cwd: str | None = Non
             encoding="utf-8", timeout=timeout, check=False,
             cwd=cwd or None,
         )
+    except subprocess.TimeoutExpired:
+        failure = "Zeitlimit"
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        failure = type(exc).__name__
+    else:
         if result.returncode == 0:
-            return result.stdout.strip()
-    except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
-        pass
+            answer = result.stdout.strip()
+            if answer:
+                return answer
+            failure = "leere Ausgabe"
+        else:
+            failure = f"Exit-Code {result.returncode}"
     # Weder Kommando noch stderr/Exception ausgeben: Sie könnten Schlüssel enthalten.
-    log.warning("jarvis: Antwort-Kommando fehlgeschlagen; verwende Sprachmodell")
+    log.warning("jarvis: Antwort-Kommando fehlgeschlagen (%s)", failure)
     return ""
 
 

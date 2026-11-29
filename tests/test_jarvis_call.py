@@ -1,6 +1,7 @@
 """Browser-Anruf: /api/jarvis/call — Wortmeldung als WAV, Antwort als Ereignisstrom."""
 
 import base64
+from contextlib import closing
 import io
 import json
 import wave
@@ -12,7 +13,9 @@ from fastapi.testclient import TestClient
 from koprotokoll import jarvis
 from koprotokoll.app import create_app
 from koprotokoll.config import Settings
-from koprotokoll.jarvis_call import ACK_TEXT, CALL_HISTORY, MAX_AUDIO_BYTES, call_sentences, speech_text, validate_audio
+from koprotokoll.jarvis_call import (
+    ACK_TEXT, CALL_HISTORY, MAX_AUDIO_BYTES, call_events, call_sentences, speech_text, validate_audio,
+)
 from koprotokoll.summarize import LLM
 from test_koprotokoll import FakeTranscriber
 
@@ -106,8 +109,7 @@ def test_condition_wav_laesst_kaputten_input_liegen(tmp_path):
     assert p.read_bytes() == b"kein wav"  # Original bleibt liegen
 
 
-def test_llm_pfad_systemprompt_enthaelt_speakprompt_und_workdir(tmp_path, monkeypatch):
-    """Auch der LLM-Pfad bekommt den Spoken-Style-Hinweis (Anruf wird vorgelesen)."""
+def test_llm_pfad_bekommt_sprechhinweis_ohne_arbeitszugriff(tmp_path, monkeypatch):
     captured = {}
 
     def fake_chat(llm, system, user):
@@ -120,7 +122,8 @@ def test_llm_pfad_systemprompt_enthaelt_speakprompt_und_workdir(tmp_path, monkey
                  jarvis_workdir=str(tmp_path))
     assert list(call_sentences(LLM(s), "Frage?")) == ["Alles klar. "]
     assert "live mit Tristan am Telefon" in captured["system"]
-    assert str(tmp_path) in captured["system"]
+    assert "keine Werkzeuge" in captured["system"]
+    assert str(tmp_path) not in captured["system"] + captured["user"]
 
 
 def test_validate_audio_nimmt_kurze_mono_aufnahmen():
@@ -309,6 +312,56 @@ def test_anruf_ohne_kontext_und_ohne_gespeicherte_datei_bei_fehler(tmp_path, mon
     with make_client(tmp_path) as client:
         client.post("/api/jarvis/call", files={"file": ("m.wav", wav(), "audio/wav")}, data={"history": "[]"})
     assert not (tmp_path / "jarvis" / "calls").exists() or not list((tmp_path / "jarvis" / "calls").glob("*.json"))
+
+
+def test_transkript_bleibt_beim_abbruch_ohne_antwort_abrufbar(tmp_path):
+    with make_client(tmp_path) as client:
+        llm = LLM(client.app.state.settings)
+        with closing(call_events(wav(), FakeTranscriber(), llm, [])) as stream:
+            question = events(next(stream))[0]["text"]
+        saved, = client.get("/api/jarvis/calls").json()["calls"]
+        assert saved["question"] == question
+        assert saved["answer"] == ""
+
+
+def test_fehlgeschlagenes_antwortkommando_wird_angesagt_und_protokolliert(
+    tmp_path, monkeypatch, caplog,
+):
+    import shlex
+    import sys
+
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True, jarvis_ref_audio=str(tmp_path / "stimme.wav"),
+                 jarvis_answer_cmd=f"{shlex.quote(sys.executable)} -c 'raise SystemExit(9)'",
+                 jarvis_workdir=str(tmp_path), llm_enabled=True)
+    prompts = []
+
+    def fake_chat(llm, system, user):
+        prompts.append((system, user))
+        yield "Hier ist die Auskunft."
+
+    def fake_tts(text, settings, out_path):
+        out_path.write_bytes(text.encode())
+
+    monkeypatch.setattr(jarvis, "chat_stream", fake_chat)
+    monkeypatch.setattr(jarvis, "tts_speech_stream", fake_tts)
+    monkeypatch.setattr("koprotokoll.jarvis_call.condition_wav", lambda _: None)
+    with TestClient(create_app(s, transcriber=FakeTranscriber(), llm=LLM(s), background=False)) as client:
+        response = client.post("/api/jarvis/call",
+                               files={"file": ("meldung.wav", wav(), "audio/wav")})
+        call, = client.get("/api/jarvis/calls").json()["calls"]
+    stream = events(response.text)
+    assert stream[-1]["type"] == "done"
+    assert len([e for e in stream if e["type"] == "text"]) == 2
+    warning, answer = (e["text"] for e in stream if e["type"] == "text")
+    assert "keine Rückmeldung" in warning
+    assert answer == "Hier ist die Auskunft."
+    assert any(e["type"] == "audio" and base64.b64decode(e["b64"]).decode() == warning.strip()
+               for e in stream)
+    assert call["answer"] == warning + answer
+    assert "Exit-Code 9" in caplog.text
+    system, user = prompts[0]
+    assert "keine Werkzeuge" in system
+    assert str(tmp_path) not in user
 
 
 def test_jarvis_config_und_settings_workdir(tmp_path):

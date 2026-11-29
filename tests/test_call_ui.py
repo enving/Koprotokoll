@@ -113,3 +113,59 @@ def test_anrufseite_zeigt_einstellungen_und_speichert_workdir(tmp_path):
         expect(page.locator("#workdir-input")).to_have_value(str(tmp_path))
         browser.close()
         assert not errors
+
+
+@pytest.mark.parametrize("pause_rejects_play", [False, True])
+def test_unterbrechen_verwirft_gepufferte_audio_saetze(tmp_path, pause_rejects_play):
+    app = make_app(tmp_path, jarvis_enabled=True)
+    with TestClient(app) as client, sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=_chrome_path(), headless=True)
+        page = browser.new_page(viewport={"width": 390, "height": 900})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def serve(route):
+            response = client.get(urlsplit(route.request.url).path)
+            route.fulfill(status=response.status_code, headers=dict(response.headers), body=response.content)
+
+        page.route("**/*", serve)
+        page.goto("http://127.0.0.1/anruf.html")
+        expect(page.locator("#call-status")).to_have_text("Bereit")
+        page.evaluate("""pauseRejectsPlay => {
+            window.played = [];
+            window.Audio = class {
+                play() {
+                    played.push(this);
+                    return new Promise((_, reject) => { this.reject = reject; });
+                }
+                pause() {
+                    if (pauseRejectsPlay) this.reject(new DOMException("Pausiert", "AbortError"));
+                }
+            };
+            let request = 0;
+            window.fetch = async () => {
+                const sentences = ++request === 1 ? ["Erster Satz.", "Veralteter Satz."] : ["Neue Antwort."];
+                const events = sentences.flatMap(text => [
+                    {type: "text", text}, {type: "audio", b64: "AA=="},
+                ]);
+                return new Response(events.map(event => "data: " + JSON.stringify(event) + "\\n\\n").join(""));
+            };
+            window.firstTurnFinished = false;
+            state = "think";
+            answerTurn(new Uint8Array()).then(() => { window.firstTurnFinished = true; });
+        }""", pause_rejects_play)
+        page.wait_for_function("played.length === 1")
+        page.evaluate("""() => {
+            stopSpeaking(true);
+            state = "think";
+            void answerTurn(new Uint8Array());
+        }""")
+        expect(page.locator("#transcript")).to_contain_text("Neue Antwort.")
+        assert "Veralteter Satz." not in page.locator("#transcript").inner_text()
+        assert page.evaluate("firstTurnFinished && played.length === 2")
+        expect(page.locator("#call-status")).to_have_text("Spricht …")
+        expect(page.locator("#transcript .notice")).to_have_count(0)
+        page.evaluate("played.at(-1).onended()")
+        expect(page.locator("#call-status")).to_have_text("Bereit — sprich einfach")
+        browser.close()
+        assert not errors

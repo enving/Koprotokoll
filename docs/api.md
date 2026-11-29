@@ -521,8 +521,9 @@ Sprachgespräch ohne neue Meetings. Der Browser erkennt die Sprechpausen, schick
 Wortmeldung als kurzes Mono-WAV (16 Bit, bis 30 s) an `POST /api/jarvis/call`
 (Formularfelder: `file`, `history` als JSON mit den letzten Wortmeldungen
 `[{"question": "…", "answer": "…"}]`, maximal 6) und spielt die Antwort satzweise ab,
-während sie entsteht. Wer Jarvis ins Wort fällt, stoppt die Wiedergabe. Die Antwort kommt
-als SSE-Ereignisstrom: `question` (erkannte Frage, Feld `text`), `text` (Antwortsatz,
+während sie entsteht. Beim Dazwischenreden stoppt der Browser den laufenden Ton und
+verwirft gepufferte Sätze dieser Antwort. Die Antwort kommt als SSE-Ereignisstrom mit
+`question` (erkannte Frage, Feld `text`), `ack` (kurze Empfangsbestätigung, Feld `text`), `text` (Antwortsatz,
 Feld `text`), `audio` (WAV des Satzes, base64, Feld `b64`), `warning` (TTS gerade nicht
 erreichbar — Text bleibt lesbar), `error` (deutsche Meldung ohne Details) und `done`.
 **Transkription:** Der Anruf erzwingt Deutsch (`de`/Primeline), wenn `KOPROTOKOLL_ASR_LANGUAGE=auto`
@@ -537,23 +538,21 @@ abgelegt (Browser-Speicher, gleicher Ablageort wie die Haupt-Oberfläche).
 
 **Kontext und Startverzeichnis im Anruf:** Wie beim Meeting-Hook bekommt Jarvis auch im
 Anruf den Kontext aus `KOPROTOKOLL_JARVIS_CONTEXT_CMD` (z. B. `kompass`) in den Prompt.
-Zusätzlich `KOPROTOKOLL_JARVIS_WORKDIR`: Startverzeichnis (workdir), in dem der
-Antwort-Harness (`KOPROTOKOLL_JARVIS_ANSWER_CMD`) ausgeführt wird; beim LLM-Pfad steht der
-Pfad im System-Prompt. In der Oberfläche einstellbar auf der Anrufseite (Einstellungen →
-Startverzeichnis), gespeichert in `data/jarvis/settings.json` (Umgebungsvariable gewinnt).
-Damit liegen z. B. Kompass (Kontext) und agentic-os-digitalalchemisten (workdir) direkt auf dem Schirm.
-Als Harness eignet sich eine komplette Agent-Session, z. B.
-`KOPROTOKOLL_JARVIS_ANSWER_CMD='/Users/macenving/.local/bin/vibe -p --output text --model glm-5-3-flash --max-turns 4 --time-limit 90 --auto-approve'`
-— Vibe liest die Nachricht auf stdin, arbeitet im workdir und kann damit Repos bearbeiten
-und T3-Threads anstoßen (schnelles Modell, damit die Antwort nicht zu lange auf sich warten
-lässt); bei Fehler/Timeout greift der LLM-Fallback. Vor dem Vorlesen wird Markdown aus der
-Antwort entfernt (`speech_text`), und die Sprechpause im Browser ist bewusst lang (2,2 s),
+Das Startverzeichnis (`KOPROTOKOLL_JARVIS_WORKDIR`) gilt für das lokale Antwort-Kommando.
+Die Anrufseite speichert es unter „Einstellungen“ in `data/jarvis/settings.json`.
+Die Umgebungsvariable hat Vorrang. Das Kommando braucht eigene Werkzeuge und Berechtigungen
+für Arbeiten an Repos und für das Weiterleiten an andere Threads.
+Springt bei einem Ausfall das Sprachmodell ein, meldet Jarvis den Wechsel im Gespräch.
+Das Serverlog nennt den Fehlertyp, das Zeitlimit oder den Rückgabecode des Kommandos.
+Vor dem Vorlesen entfernt Jarvis Markdown. Der Browser wartet 2,2 Sekunden auf das Sprechende,
 damit Denkpausen eine Wortmeldung nicht abschneiden.
 
-**Gesprächmitschnitt:** Jede beantwortete Wortmeldung wird unter `data/jarvis/calls/<zeitstempel>.json`
-abgelegt (`question`, `answer`, `ts`) und ist lesbar über `GET /api/jarvis/calls` (Liste, max. 50)
-und `GET /api/jarvis/calls/{name}`. Konfiguration (ohne Schlüssel) über `GET /api/jarvis/config`;
-workdir setzen über `POST /api/jarvis/settings` (`{"workdir": "/pfad/zum/repo"}`).
+**Gesprächsmitschnitt.** Jarvis speichert die Wortmeldung nach der Spracherkennung unter
+`data/jarvis/calls/`. Das Feld `answer` bleibt leer, bis ein vollständiger Antworttext vorliegt.
+Mit `GET /api/jarvis/calls` lassen sich die letzten 50 Einträge abrufen. `GET /api/jarvis/calls/{name}`
+liefert einen Eintrag mit `question`, `answer` und `ts`. Die Konfiguration steht unter
+`GET /api/jarvis/config`. Das Startverzeichnis setzt `POST /api/jarvis/settings`
+mit `{"workdir": "/pfad/zum/repo"}`.
 
 **Stimme:** Ist `KOPROTOKOLL_JARVIS_REF_AUDIO` gesetzt, wird diese Datei per Voice-Cloning
 (Voxtral, Modell `KOPROTOKOLL_JARVIS_TTS_MODEL`) als Stimme verwendet — die Stimme ist also

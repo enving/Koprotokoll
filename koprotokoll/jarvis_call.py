@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import closing, suppress
 from io import BytesIO
 import json
 import logging
@@ -65,15 +65,21 @@ def speech_text(sentence: str) -> str:
 
 def call_sentences(llm: LLM, message: str) -> Iterator[str]:
     settings = llm.s
-    answer = jarvis.command_answer(settings.jarvis_answer_cmd, message, settings.jarvis_timeout,
+    command_message = message
+    if settings.jarvis_workdir:
+        command_message += f"\n\nArbeitsverzeichnis dieses Gesprächs: {settings.jarvis_workdir}"
+    answer = jarvis.command_answer(settings.jarvis_answer_cmd, command_message, settings.jarvis_timeout,
                                    cwd=settings.jarvis_workdir or None)
     if answer:
         yield from jarvis.iter_sentences([answer])
     elif settings.llm_enabled:
-        system = jarvis.SYSTEM_PROMPT + "\n" + jarvis.SPEAK_PROMPT
-        if settings.jarvis_workdir:
-            system += (f"\nDu arbeitest auf dem Mac von Tristan. Startverzeichnis für Agents und Repos: "
-                       f"{settings.jarvis_workdir}.")
+        if settings.jarvis_answer_cmd.strip():
+            yield "Der Arbeitsassistent hat keine Rückmeldung geliefert. "
+        system = (
+            f"{jarvis.SYSTEM_PROMPT}\n{jarvis.SPEAK_PROMPT}\n"
+            "Du hast in diesem Anruf keine Werkzeuge für Arbeitsaufträge. "
+            "Behaupte nie, einen Auftrag ausgeführt, gespeichert oder weitergeleitet zu haben."
+        )
         with closing(jarvis.chat_stream(llm, system, message)) as chunks:
             yield from jarvis.iter_sentences(chunks)
 
@@ -98,15 +104,17 @@ def condition_wav(path: Path) -> None:
         log.warning("Jarvis-Anruf: Audio-Conditioning fehlgeschlagen, sende Original")
 
 
-def save_call_turn(settings: Settings, question: str, answer: str) -> None:
-    """Eine Wortmeldung samt Antwort unter data/jarvis/calls/ ablegen (zum Nachlesen per API)."""
+def save_call_turn(path: Path, record: dict[str, float | str]) -> None:
+    """Die Wortmeldung atomar speichern, während die API die Datei lesen kann."""
+    temporary = path.with_suffix(".tmp")
     try:
-        calls_dir = settings.data_dir / "jarvis" / "calls"
-        calls_dir.mkdir(parents=True, exist_ok=True)
-        name = time.strftime("%Y%m%d-%H%M%S") + f"-{uuid.uuid4().hex[:6]}.json"
-        record = {"ts": round(time.time(), 3), "question": question, "answer": answer}
-        (calls_dir / name).write_text(json.dumps(record, ensure_ascii=False, indent=2))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary.touch(mode=0o600, exist_ok=True)
+        temporary.write_text(json.dumps(record, ensure_ascii=False, indent=2))
+        temporary.replace(path)
     except OSError:
+        with suppress(OSError):
+            temporary.unlink(missing_ok=True)
         log.warning("Jarvis-Anruf: Wortmeldung konnte nicht gespeichert werden")
 
 
@@ -120,6 +128,11 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
         if not question:
             yield event("error", message="Ich habe keine Sprache erkannt. Sprich noch einmal.")
             return
+        now = time.time()
+        name = time.strftime("%Y%m%d-%H%M%S", time.localtime(now)) + f"-{uuid.uuid4().hex}.json"
+        call_path = settings.data_dir / "jarvis" / "calls" / name
+        record = {"ts": round(now, 3), "question": question, "answer": ""}
+        save_call_turn(call_path, record)
         yield event("question", text=question)
         # Sofortiges Lebenszeichen, während die Antwort rechnet (LLM/Harness dauert Sekunden
         # bis über eine Minute) — sonst wirkt der Anruf tot. 29.11.: Tristan wartete ~1 min
@@ -142,21 +155,15 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
         # Spoken-Style-Hinweis steht in der Nachricht selbst, damit auch der Harness
         # (KOPROTOKOLL_JARVIS_ANSWER_CMD, bekommt die Nachricht auf stdin) Klartext liefert.
         message = jarvis.SPEAK_PROMPT + "\n\n" + jarvis.build_user_message(user_text, context)
-        # Arbeitsverzeichnis nennen: 29.11. fragte der Harness trotz workdir „Wo liegt das
-        # Repository?“ — ohne expliziten Pfad im Prompt sucht er nicht in seinem cwd.
-        if settings.jarvis_workdir:
-            message += f"\n\nArbeitsverzeichnis dieses Gesprächs: {settings.jarvis_workdir}"
 
         with TemporaryDirectory(prefix="anruf-", dir=tmp_root) as tmp:
             audio_path = Path(tmp) / "antwort"
-            spoken = False
             voice_failed = False
             answer_text = ""
             with closing(call_sentences(llm, message)) as sentences:
                 for sentence in sentences:
                     yield event("text", text=sentence)
                     answer_text += sentence
-                    spoken = True
                     if voice_failed:
                         continue
                     try:
@@ -171,8 +178,9 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
                         yield event("warning", message="Die Sprachausgabe ist gerade nicht erreichbar.")
                     else:
                         yield event("audio", b64=base64.b64encode(audio).decode("ascii"))
-            if spoken:
-                save_call_turn(settings, question, answer_text)
+            if answer_text:
+                record["answer"] = answer_text
+                save_call_turn(call_path, record)
                 yield event("done")
             else:
                 yield event("error", message="Jarvis hat keine Antwort geliefert.")
