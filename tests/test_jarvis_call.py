@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from koprotokoll import jarvis
 from koprotokoll.app import create_app
 from koprotokoll.config import Settings
-from koprotokoll.jarvis_call import CALL_HISTORY, MAX_AUDIO_BYTES, speech_text, validate_audio
+from koprotokoll.jarvis_call import CALL_HISTORY, MAX_AUDIO_BYTES, call_sentences, speech_text, validate_audio
 from koprotokoll.summarize import LLM
 from test_koprotokoll import FakeTranscriber
 
@@ -78,6 +78,23 @@ def test_condition_wav_laesst_kaputten_input_liegen(tmp_path):
     p.write_bytes(b"kein wav")
     condition_wav(p)  # darf nicht werfen
     assert p.read_bytes() == b"kein wav"  # Original bleibt liegen
+
+
+def test_llm_pfad_systemprompt_enthaelt_speakprompt_und_workdir(tmp_path, monkeypatch):
+    """Auch der LLM-Pfad bekommt den Spoken-Style-Hinweis (Anruf wird vorgelesen)."""
+    captured = {}
+
+    def fake_chat(llm, system, user):
+        captured["system"] = system
+        captured["user"] = user
+        yield "Alles klar. "
+
+    monkeypatch.setattr(jarvis, "chat_stream", fake_chat)
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True, llm_enabled=True,
+                 jarvis_workdir=str(tmp_path))
+    assert list(call_sentences(LLM(s), "Frage?")) == ["Alles klar. "]
+    assert "live mit Tristan am Telefon" in captured["system"]
+    assert str(tmp_path) in captured["system"]
 
 
 def test_validate_audio_nimmt_kurze_mono_aufnahmen():
@@ -247,6 +264,7 @@ def test_anruf_nimmt_kontext_und_speichert_die_wortmeldung(tmp_path, monkeypatch
         record = json.loads(calls[0].read_text())
         assert record["question"].startswith("Guten Morgen")
         assert "KONTEXT123" in record["answer"]
+        assert "live mit Tristan am Telefon" in record["answer"]  # Spoken-Style-Hinweis in der Nachricht
         # API: Liste und Detail
         listing = client.get("/api/jarvis/calls").json()["calls"]
         assert len(listing) == 1 and listing[0]["name"] == calls[0].name

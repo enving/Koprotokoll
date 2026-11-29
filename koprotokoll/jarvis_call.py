@@ -68,7 +68,7 @@ def call_sentences(llm: LLM, message: str) -> Iterator[str]:
     if answer:
         yield from jarvis.iter_sentences([answer])
     elif settings.llm_enabled:
-        system = jarvis.SYSTEM_PROMPT
+        system = jarvis.SYSTEM_PROMPT + "\n" + jarvis.SPEAK_PROMPT
         if settings.jarvis_workdir:
             system += (f"\nDu arbeitest auf dem Mac von Tristan. Startverzeichnis für Agents und Repos: "
                        f"{settings.jarvis_workdir}.")
@@ -123,7 +123,9 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
         user_text = f"{conversation}\n\nAktuelle Frage: {question}" if conversation else question
         context = (jarvis.build_context(settings.jarvis_context_cmd, settings.jarvis_timeout)
                    if settings.jarvis_context_cmd else "")
-        message = jarvis.build_user_message(user_text, context)
+        # Spoken-Style-Hinweis steht in der Nachricht selbst, damit auch der Harness
+        # (KOPROTOKOLL_JARVIS_ANSWER_CMD, bekommt die Nachricht auf stdin) Klartext liefert.
+        message = jarvis.SPEAK_PROMPT + "\n\n" + jarvis.build_user_message(user_text, context)
 
         with TemporaryDirectory(prefix="anruf-", dir=tmp_root) as tmp:
             audio_path = Path(tmp) / "antwort"

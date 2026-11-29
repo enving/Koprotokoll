@@ -564,7 +564,10 @@ Datenordner lassen — Ablage in `/tmp` überlebt keinen Neustart. Endpunkt ist
 `POST {llm_base_url}/audio/speech` (bei Mistral nur `voxtral-mini-tts-latest` verfügbar).
 **Audio-Kette fürs Telefon:** Voxtral liefert ~-26 LUFS — zu leise für Telefonlautsprecher.
 Jeder Antwortsatz wird serverseitig per ffmpeg auf -14 LUFS normalisiert (highpass 100 Hz,
-Limiter), im Browser läuft die Wiedergabe zusätzlich mit Gain 1,6.
+Limiter), im Browser läuft die Wiedergabe über ein Audio-Element (iOS Safari; decodeAudioData
+lieferte dort „Load failed“). **Spoken-Style:** Im Anruf bekommen sowohl der LLM-System-Prompt
+als auch die Harness-Nachricht (stdin) den Hinweis, live am Telefon zu sprechen — kurze Sätze,
+reiner Fließtext, kein Markdown; die Anzeige bereinigt Markdown clientseitig zusätzlich.
 
 Start vom iPhone: `python scripts/create_iphone_call_shortcut.py --call-url
 https://<mac>.ts.net:8444/anruf.html --output Jarvis-anrufen.shortcut` — der Kurzbefehl

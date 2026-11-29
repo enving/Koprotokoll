@@ -214,26 +214,31 @@ async function finishTurn() {
 function stopSpeaking(bargeIn) {
   if (speakAbort) speakAbort.abort();
   speakAbort = null;
-  for (const src of sources) { try { src.stop(); } catch { /* schon zu Ende */ } }
+  for (const s of sources) { try { s.stop(); } catch { /* schon zu Ende */ } }
   sources = [];
   if (bargeIn) setStatus("Hört zu …");
 }
 
+function cleanText(s) {
+  // Anzeige/Verlauf ohne Markdown — die Stimme liest ohnehin die bereinigte Fassung.
+  return s.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_`#>~[\]()]/g, "").replace(/\s+/g, " ").trim();
+}
+
 async function playSentence(b64) {
   const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-  const audio = await audioCtx.decodeAudioData(bytes.buffer);
-  return new Promise((resolve) => {
-    const src = audioCtx.createBufferSource();
-    src.buffer = audio;
-    src.onended = resolve;
-    // Telefonlautsprecher: Extra-Gain, sonst ist die Stimme zu leise (Voxtral ~-26 LUFS).
-    const gain = audioCtx.createGain();
-    gain.gain.value = 1.6;
-    src.connect(gain);
-    gain.connect(audioCtx.destination);
-    sources.push(src);
-    src.start();
-  });
+  // iOS Safari: Audio-Element mit Blob-URL statt decodeAudioData — das lieferte „Load failed“.
+  const url = URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
+  const el = new Audio(url);
+  sources.push({ stop: () => { try { el.pause(); el.currentTime = 0; } catch { /* egal */ } } });
+  try {
+    await new Promise((resolve, reject) => {
+      el.onended = resolve;
+      el.onerror = () => reject(new Error("Audio nicht ladbar"));
+      el.play().catch(reject);
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 async function answerTurn(wav) {
@@ -241,7 +246,7 @@ async function answerTurn(wav) {
   form.append("file", new Blob([wav], { type: "audio/wav" }), "meldung.wav");
   form.append("history", JSON.stringify(history.slice(-6)));
   speakAbort = new AbortController();
-  let question = null, answerEl = null;
+  let question = null, answerEl = null, audioFailed = false;
   try {
     const res = await api("/api/jarvis/call", { method: "POST", body: form, signal: speakAbort.signal });
     if (res.status === 401) { state = "listen"; askKey(); return; }
@@ -266,9 +271,12 @@ async function answerTurn(wav) {
         if (ev.type === "question") { question = ev.text; say("user", ev.text, "Du"); }
         else if (ev.type === "text") {
           if (!answerEl) { answerEl = say("jarvis", "", "Jarvis"); state = "speak"; setStatus("Spricht …"); }
-          answerEl.textContent += ev.text;
+          answerEl.textContent += cleanText(ev.text);
           transcript.scrollTop = transcript.scrollHeight;
-        } else if (ev.type === "audio") { await playSentence(ev.b64); }
+        } else if (ev.type === "audio") {
+          try { await playSentence(ev.b64); }
+          catch { if (!audioFailed) { audioFailed = true; notice("Ein Audio-Satz konnte nicht abgespielt werden.", true); } }
+        }
         else if (ev.type === "warning") notice(ev.message);
         else if (ev.type === "error") throw new Error(ev.message);
       }

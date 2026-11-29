@@ -63,6 +63,13 @@ SYSTEM_PROMPT = (
     "Pfade. Wenn du etwas nicht weißt, sag es ehrlich."
 )
 
+# Live-Anruf (Telefonat): Die Antwort wird vorgelesen — deshalb reiner Fließtext ohne Markdown.
+SPEAK_PROMPT = (
+    "Du sprichst gerade live mit Tristan am Telefon. Antworte spoken-tauglich: nur kurze Sätze, "
+    "reiner Fließtext, keine Markdown-Formatierung (keine **, *, -, #, Klammern, Links), "
+    "keine Aufzählungen oder Tabellen — nur das, was man gut vorlesen kann."
+)
+
 
 def trigger_regex(trigger: str) -> re.Pattern:
     # ASR verschreibt das Triggerwort leicht („Javis“ statt „Jarvis“) — deshalb tolerant:
