@@ -57,6 +57,29 @@ def test_vad_pause_darf_denkpausen_nicht_abschneiden():
     assert "endMs: 2200" in js
 
 
+def test_condition_wav_macht_leise_stimme_lauter(tmp_path):
+    """Voxtral liefert ~-26 LUFS — fürs Telefon auf -14 LUFS normalisieren (gemessen 29.11.)."""
+    import numpy as np
+    import soundfile as sf
+    from koprotokoll.jarvis_call import condition_wav
+    p = tmp_path / "leise.wav"
+    t = np.arange(24000) / 24000
+    sf.write(p, (0.02 * np.sin(2 * np.pi * 220 * t)).astype(np.float32), 24000)
+    before = float(np.abs(sf.read(p, dtype="float32")[0]).max())
+    condition_wav(p)
+    data, rate = sf.read(p, dtype="float32")
+    after = float(np.abs(data).max())
+    assert rate == 24000 and after > before * 4  # deutlich lauter, valides 24-kHz-WAV
+
+
+def test_condition_wav_laesst_kaputten_input_liegen(tmp_path):
+    from koprotokoll.jarvis_call import condition_wav
+    p = tmp_path / "kaputt.wav"
+    p.write_bytes(b"kein wav")
+    condition_wav(p)  # darf nicht werfen
+    assert p.read_bytes() == b"kein wav"  # Original bleibt liegen
+
+
 def test_validate_audio_nimmt_kurze_mono_aufnahmen():
     validate_audio(wav())
     validate_audio(wav(rate=48000, seconds=0.2))

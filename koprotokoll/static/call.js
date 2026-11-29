@@ -226,7 +226,11 @@ async function playSentence(b64) {
     const src = audioCtx.createBufferSource();
     src.buffer = audio;
     src.onended = resolve;
-    src.connect(audioCtx.destination);
+    // Telefonlautsprecher: Extra-Gain, sonst ist die Stimme zu leise (Voxtral ~-26 LUFS).
+    const gain = audioCtx.createGain();
+    gain.gain.value = 1.6;
+    src.connect(gain);
+    gain.connect(audioCtx.destination);
     sources.push(src);
     src.start();
   });

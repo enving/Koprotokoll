@@ -560,7 +560,11 @@ workdir setzen über `POST /api/jarvis/settings` (`{"workdir": "/pfad/zum/repo"}
 *die Stimme aus der Referenzdatei*, nicht eine eingebaute Mistral-Stimme. Ohne ref_audio
 klingt `KOPROTOKOLL_JARVIS_VOICE_ID` (voreingestellte Stimme). Eigene Stimme: eine WAV mit
 eigener Sprache als ref_audio eintragen (z. B. `data/anfang-16-verstaerkt.wav`) und im
-Datenordner lassen — Ablage in `/tmp` überlebt keinen Neustart.
+Datenordner lassen — Ablage in `/tmp` überlebt keinen Neustart. Endpunkt ist
+`POST {llm_base_url}/audio/speech` (bei Mistral nur `voxtral-mini-tts-latest` verfügbar).
+**Audio-Kette fürs Telefon:** Voxtral liefert ~-26 LUFS — zu leise für Telefonlautsprecher.
+Jeder Antwortsatz wird serverseitig per ffmpeg auf -14 LUFS normalisiert (highpass 100 Hz,
+Limiter), im Browser läuft die Wiedergabe zusätzlich mit Gain 1,6.
 
 Start vom iPhone: `python scripts/create_iphone_call_shortcut.py --call-url
 https://<mac>.ts.net:8444/anruf.html --output Jarvis-anrufen.shortcut` — der Kurzbefehl

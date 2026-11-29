@@ -9,6 +9,7 @@ from io import BytesIO
 import json
 import logging
 import re
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
@@ -75,6 +76,26 @@ def call_sentences(llm: LLM, message: str) -> Iterator[str]:
             yield from jarvis.iter_sentences(chunks)
 
 
+def condition_wav(path: Path) -> None:
+    """Antwort-Audio fürs Telefon aufbereiten: Voxtral liefert ~-26 LUFS (zu leise für
+    Telefonlautsprecher) — auf -14 LUFS normalisieren, Brummen unter 100 Hz entfernen,
+    hart limitieren. Bei Fehler bleibt die Originaldatei liegen."""
+    tmp = path.with_suffix(".cond.wav")
+    try:
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(path),
+             "-af", "highpass=f=100,loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=-1.5dB",
+             "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", str(tmp)],
+            check=True, capture_output=True, timeout=20)
+        tmp.replace(path)
+    except (OSError, subprocess.SubprocessError):
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        log.warning("Jarvis-Anruf: Audio-Conditioning fehlgeschlagen, sende Original")
+
+
 def save_call_turn(settings: Settings, question: str, answer: str) -> None:
     """Eine Wortmeldung samt Antwort unter data/jarvis/calls/ ablegen (zum Nachlesen per API)."""
     try:
@@ -118,6 +139,7 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
                         continue
                     try:
                         jarvis.tts_speech_stream(speech_text(sentence), settings, audio_path)
+                        condition_wav(audio_path)
                         audio = audio_path.read_bytes()
                         if not audio:
                             raise ValueError("Leere Sprachausgabe")
