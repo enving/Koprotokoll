@@ -1262,8 +1262,8 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         if save_meeting:
             # Schlank ablegen: Audio nach data/media, Segmente direkt aus der
             # ohnehin berechneten Transkription übernehmen – die Pipeline läuft
-            # nicht erneut (kein zweites Transkribieren, keine Sprechererkennung,
-            # keine Zusammenfassung).
+            # nicht erneut (kein zweites Transkribieren, keine Sprechererkennung).
+            # Zusammenfassung lokal per Heuristik (siehe unten).
             text = " ".join(w.text for w in words).strip()
             meeting_id = db.create_meeting(title_from_transcript(text), Path(file.filename or "aufnahme").stem,
                                            num_speakers,
@@ -1279,6 +1279,14 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
                                    diarization=diarization)
             db.update_meeting(meeting_id, audio_path=str(dst), duration=duration,
                               status="done", progress=1.0, error=None)
+            # Übersicht füllen: lokale Heuristik-Zusammenfassung (kein LLM-Call beim Upload).
+            # Ohne summary zeigt die Übersicht dauerhaft den Platzhalter „erscheint, sobald
+            # die Verarbeitung abgeschlossen ist“ – auch wenn das Meeting längst done ist.
+            from .summarize import summarize
+            stored = db.get_meeting(meeting_id)
+            summary = summarize(db.get_segments(meeting_id), stored["speakers"], None)
+            summary.pop("warning", None)  # „kein Sprachmodell konfiguriert“ stimmt hier nicht
+            db.update_meeting(meeting_id, summary=summary)
             if isinstance(llm, LLM):
                 from . import jarvis
                 jarvis.maybe_run(db, meeting_id, llm, s, s.data_dir / "jarvis")

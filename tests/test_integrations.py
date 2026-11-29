@@ -275,6 +275,9 @@ def test_transcription_save_meeting_keeps_audio_and_transcript_title(client, tmp
     assert list((tmp_path / "media").glob(f"{mid}.*")), "Audio liegt nicht in data/media"
     assert detail["audio"]["bytes"] > 0
     assert list((tmp_path / "tmp").iterdir()) == []
+    # Upload bekommt lokale Heuristik-Zusammenfassung (Übersicht nicht leer)
+    assert detail["summary"] and detail["summary"]["engine"] == "heuristik"
+    assert detail["summary"]["overview"]
     # ohne save_meeting bleibt alles flüchtig
     r2 = _transcribe(client, tmp_path)
     assert "x-koprotokoll-meeting" not in r2.headers
