@@ -115,6 +115,35 @@ def test_anrufseite_zeigt_einstellungen_und_speichert_workdir(tmp_path):
         assert not errors
 
 
+def test_anrufseite_laedt_startverzeichnis_nach_schluessel(tmp_path):
+    app = make_app(tmp_path, jarvis_enabled=True)
+    with TestClient(app) as client, sync_playwright() as pw:
+        assert client.post("/api/jarvis/settings", json={"workdir": str(tmp_path)}).status_code == 200
+        key = client.post("/api/keys", json={"name": "Browserprobe"}).json()["key"]
+        browser = pw.chromium.launch(executable_path=_chrome_path(), headless=True)
+        page = browser.new_page(viewport={"width": 390, "height": 900})
+
+        def serve(route):
+            request = route.request
+            headers = {"X-Forwarded-For": "192.0.2.8"}
+            if authorization := request.headers.get("authorization"):
+                headers["Authorization"] = authorization
+            response = client.get(urlsplit(request.url).path, headers=headers)
+            route.fulfill(status=response.status_code, headers=dict(response.headers), body=response.content)
+
+        page.route("**/*", serve)
+        page.goto("http://127.0.0.1/anruf.html")
+        expect(page.locator("#key-card")).to_be_visible()
+        page.locator("#settings-card summary").click()
+        message_before = page.locator("#jarvis-config-info").inner_text()
+        page.locator("#key-input").fill(key)
+        page.locator("#key-form button").click()
+        expect(page.locator("#call-status")).to_have_text("Bereit")
+        expect(page.locator("#workdir-input")).to_have_value(str(tmp_path))
+        assert "API-Schlüssel" in message_before
+        browser.close()
+
+
 @pytest.mark.parametrize("pause_rejects_play", [False, True])
 def test_unterbrechen_verwirft_gepufferte_audio_saetze(tmp_path, pause_rejects_play):
     app = make_app(tmp_path, jarvis_enabled=True)

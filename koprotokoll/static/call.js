@@ -78,12 +78,16 @@ async function checkReady() {
   try {
     const res = await api("/api/jarvis/call");
     if (res.status === 401) { ready = false; callBtn.disabled = true; askKey(); return; }
+    loadJarvisConfig();
     if (res.ok) { ready = true; keyCard.hidden = true; callBtn.disabled = false; setStatus("Bereit"); return; }
     const data = await res.json().catch(() => ({}));
     setStatus("Nicht bereit");
     notice(data.detail || `Server antwortet mit ${res.status}.`, true);
     return;
-  } catch { setStatus("Offline"); }
+  } catch {
+    setStatus("Offline");
+    $("#jarvis-config-info").textContent = "Konfiguration nicht erreichbar.";
+  }
   ready = false;
   callBtn.disabled = true;
 }
@@ -91,6 +95,7 @@ async function checkReady() {
 function askKey() {
   keyCard.hidden = false;
   setStatus("API-Schlüssel nötig");
+  $("#jarvis-config-info").textContent = "Gib den API-Schlüssel ein, um das Startverzeichnis zu laden.";
 }
 
 $("#key-form").addEventListener("submit", (e) => {
@@ -421,4 +426,3 @@ document.addEventListener("visibilitychange", onHidden);
 window.addEventListener("pagehide", onHidden);
 
 checkReady();
-loadJarvisConfig();

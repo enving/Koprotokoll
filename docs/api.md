@@ -534,7 +534,8 @@ dem Grund (Jarvis aus, keine Stimme eingerichtet, externe Übertragung nicht bes
 Voraussetzungen wie beim Assistent-Hook: `KOPROTOKOLL_JARVIS=1`, Stimme
 (`KOPROTOKOLL_JARVIS_VOICE_ID` oder `KOPROTOKOLL_JARVIS_REF_AUDIO`) und Antwort-Konfiguration
 (LLM oder `KOPROTOKOLL_JARVIS_ANSWER_CMD`). Der API-Schlüssel wird einmalig in der Seite
-abgelegt (Browser-Speicher, gleicher Ablageort wie die Haupt-Oberfläche).
+abgelegt (Browser-Speicher, gleicher Ablageort wie die Haupt-Oberfläche). Nach erfolgreicher
+Schlüsselprüfung lädt die Anrufseite den gespeicherten Pfad und die übrigen Einstellungen.
 
 **Kontext und Startverzeichnis im Anruf:** Wie beim Meeting-Hook bekommt Jarvis auch im
 Anruf den Kontext aus `KOPROTOKOLL_JARVIS_CONTEXT_CMD` (z. B. `kompass`) in den Prompt.
