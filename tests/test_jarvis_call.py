@@ -68,15 +68,19 @@ def test_barge_in_und_sofort_ack_im_client_verankert():
     assert 'state !== "capture"' in js or 'state === "think" || state === "speak"' in js  # finally überschreibt Barge-in nicht
 
 
-def test_app_wechsel_beendet_gespraech_sofort():
-    # 29.11.: Tristan wechselte die App — Jarvis redete im Hintergrund weiter und das Mikrofon
-    # lief weiter. visibilitychange/pagehide müssen sofort endCall() auslösen.
+def test_app_wechsel_laesst_gespraech_im_hintergrund_weiterlaufen():
+    # 29.11.: Tristan will, dass das Gespräch beim App-Wechsel WEITERLÄUFT („im Hintergrund
+    # weitermachen geht nicht“). visibilitychange darf nicht mehr auflegen, sondern nur den
+    # Zustand markieren; beim Zurückkommen wird ein beendetes Mikrofon neu geholt (restartMic).
     import koprotokoll
     js = (Path(koprotokoll.__file__).parent / "static" / "call.js").read_text()
     assert 'document.addEventListener("visibilitychange"' in js
     assert 'window.addEventListener("pagehide"' in js
-    assert "document.hidden" in js
-    assert "endCall();" in js
+    assert "Im Hintergrund" in js                 # Zustand wird nur markiert
+    assert "restartMic" in js                      # Mikrofon wird nach App-Wechsel neu geholt
+    assert "readyState === \"ended\"" in js
+    hidden_block = js.split("function onHidden()", 1)[1].split("document.addEventListener", 1)[0]
+    assert "endCall()" not in hidden_block         # App-Wechsel legt NICHT auf
 
 
 def test_condition_wav_macht_leise_stimme_lauter(tmp_path):

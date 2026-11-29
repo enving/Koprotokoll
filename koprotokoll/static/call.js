@@ -309,7 +309,7 @@ async function answerTurn(wav) {
 }
 
 // ---------------------------------------------------------------- Start & Stopp
-async function startCall() {
+async function setupMic() {
   micStream = await navigator.mediaDevices.getUserMedia({
     audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
   });
@@ -323,6 +323,31 @@ async function startCall() {
   processor.connect(mute);
   mute.connect(audioCtx.destination);
   processor.onaudioprocess = (e) => onAudio(new Float32Array(e.inputBuffer.getChannelData(0)));
+}
+
+// Mikrofon nach App-Wechsel neu aufsetzen (iOS beendet backgrounded Tracks), Zustand bleibt.
+async function restartMic() {
+  try {
+    if (processor) processor.onaudioprocess = null;
+    processor?.disconnect();
+    micStream?.getTracks().forEach((t) => t.stop());
+    await audioCtx?.close().catch(() => {});
+    await setupMic();
+    notice("Mikrofon wieder aktiv.");
+  } catch (err) {
+    notice(`Mikrofon nach App-Wechsel nicht verfügbar: ${err.message || err}`, true);
+  }
+}
+
+async function startCall() {
+  await setupMic();
+  // MediaSession: iOS zeigt das Gespräch im Kontrollzentrum und pausiert nicht von selbst.
+  if (navigator.mediaSession) {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: "Jarvis anrufen", artist: "Koprotokoll", album: "Live-Gespräch",
+    });
+    navigator.mediaSession.setActionHandler("pause", () => stopSpeaking(false));
+  }
   ring = []; segment = []; history = [];
   state = "listen";
   callBtn.innerHTML = '<span class="call-dot" aria-hidden="true">●</span>Auflegen';
@@ -356,13 +381,20 @@ callBtn.addEventListener("click", async () => {
   } else endCall();
 });
 
-// App-Wechsel (iOS: anderer Tab/App, Bildschirm aus): Jarvis darf nicht weiterreden und
-// das Mikrofon darf nicht weiterlaufen — sofort auflegen. 29.11.: Tristan wechselte die App,
-// die Antwort spielte im Hintergrund weiter.
+// App-Wechsel: Gespräch soll im Hintergrund WEITERLAUFEN (Tristan, 29.11.: „Im Hintergrund
+// weitermachen“). iOS spielt laufende Audio-Elemente im Hintergrund weiter — wir legen daher
+// NICHT auf, sondern markieren nur den Zustand. Beim Zurückkommen wird das Mikrofon neu
+// geholt, falls iOS die Tracks beendet hat (getUserMedia wird im Hintergrund suspendiert).
 function onHidden() {
-  if (document.hidden && state !== "off") {
-    endCall();
-    notice("App gewechselt — Gespräch beendet, Jarvis hört auf zu reden.");
+  if (document.hidden) {
+    // Mikrofon und Wiedergabe sollen anbleiben wie bei einem normalen Anruf. iOS erlaubt
+    // Seiten mit laufendem Audio das Weiterlaufen im Hintergrund — AudioContext aktiv halten.
+    audioCtx?.resume().catch(() => {});
+    if (state !== "off") setStatus("Im Hintergrund — Jarvis macht weiter");
+  } else if (state !== "off") {
+    if (micStream && micStream.getTracks().some((t) => t.readyState === "ended")) restartMic();
+    audioCtx?.resume().catch(() => {});
+    setStatus("Bereit — sprich einfach");
   }
 }
 document.addEventListener("visibilitychange", onHidden);
