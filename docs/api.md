@@ -525,6 +525,9 @@ während sie entsteht. Wer Jarvis ins Wort fällt, stoppt die Wiedergabe. Die An
 als SSE-Ereignisstrom: `question` (erkannte Frage, Feld `text`), `text` (Antwortsatz,
 Feld `text`), `audio` (WAV des Satzes, base64, Feld `b64`), `warning` (TTS gerade nicht
 erreichbar — Text bleibt lesbar), `error` (deutsche Meldung ohne Details) und `done`.
+**Transkription:** Der Anruf erzwingt Deutsch (`de`/Primeline), wenn `KOPROTOKOLL_ASR_LANGUAGE=auto`
+— Parakeet v3 transkribierte im Auto-Modus deutsches Gesprochenes teils als Englisch
+(belegter Mitschnitt 29.11.). Eine explizit konfigurierte Sprache gewinnt.
 `GET /api/jarvis/call` prüft vorab die Bereitschaft: `{"ready": true}` oder 503/403 mit
 dem Grund (Jarvis aus, keine Stimme eingerichtet, externe Übertragung nicht bestätigt).
 Voraussetzungen wie beim Assistent-Hook: `KOPROTOKOLL_JARVIS=1`, Stimme
@@ -539,6 +542,10 @@ Antwort-Harness (`KOPROTOKOLL_JARVIS_ANSWER_CMD`) ausgeführt wird; beim LLM-Pfa
 Pfad im System-Prompt. In der Oberfläche einstellbar auf der Anrufseite (Einstellungen →
 Startverzeichnis), gespeichert in `data/jarvis/settings.json` (Umgebungsvariable gewinnt).
 Damit liegen z. B. Kompass (Kontext) und agentic-os-digitalalchemisten (workdir) direkt auf dem Schirm.
+Als Harness eignet sich eine komplette Agent-Session, z. B.
+`KOPROTOKOLL_JARVIS_ANSWER_CMD='/Users/macenving/.local/bin/vibe -p --output text --max-turns 5 --time-limit 110'`
+— Vibe liest die Nachricht auf stdin, arbeitet im workdir und kann damit Repos bearbeiten
+und T3-Threads anstoßen; bei Fehler/Timeout greift der LLM-Fallback.
 
 **Gesprächmitschnitt:** Jede beantwortete Wortmeldung wird unter `data/jarvis/calls/<zeitstempel>.json`
 abgelegt (`question`, `answer`, `ts`) und ist lesbar über `GET /api/jarvis/calls` (Liste, max. 50)
@@ -548,8 +555,9 @@ workdir setzen über `POST /api/jarvis/settings` (`{"workdir": "/pfad/zum/repo"}
 **Stimme:** Ist `KOPROTOKOLL_JARVIS_REF_AUDIO` gesetzt, wird diese Datei per Voice-Cloning
 (Voxtral, Modell `KOPROTOKOLL_JARVIS_TTS_MODEL`) als Stimme verwendet — die Stimme ist also
 *die Stimme aus der Referenzdatei*, nicht eine eingebaute Mistral-Stimme. Ohne ref_audio
-klingt `KOPROTOKOLL_JARVIS_VOICE_ID` (voreingestellte Stimme). Achtung: Ablage in `/tmp`
-überlebt keinen Neustart — Referenz-WAV besser im Datenordner lassen.
+klingt `KOPROTOKOLL_JARVIS_VOICE_ID` (voreingestellte Stimme). Eigene Stimme: eine WAV mit
+eigener Sprache als ref_audio eintragen (z. B. `data/anfang-16-verstaerkt.wav`) und im
+Datenordner lassen — Ablage in `/tmp` überlebt keinen Neustart.
 
 Start vom iPhone: `python scripts/create_iphone_call_shortcut.py --call-url
 https://<mac>.ts.net:8444/anruf.html --output Jarvis-anrufen.shortcut` — der Kurzbefehl

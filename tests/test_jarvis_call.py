@@ -249,3 +249,48 @@ def test_jarvis_settings_leer_leert_workdir(tmp_path):
     with make_client(tmp_path, jarvis_workdir=str(tmp_path)) as client:
         assert client.post("/api/jarvis/settings", json={"workdir": "  "}).json() == {"workdir": ""}
         assert client.get("/api/jarvis/config").json()["workdir"] == ""
+
+
+# ------------------------------------------------------------------ Transkriptionssprache im Anruf
+class RecordingTranscriber(FakeTranscriber):
+    asr_info = {"model": "fake", "model_path": "/fake", "quantization": None}
+
+
+def test_anruf_nutzt_deutsch_wenn_asr_auto(monkeypatch, tmp_path):
+    """Auto-Modus (Parakeet v3) transkribierte Deutsch teils als Englisch — der Anruf erzwingt de."""
+    from koprotokoll import app as app_mod
+    modes = []
+
+    def recording_create(settings, mode=None):
+        modes.append(mode)
+        return RecordingTranscriber()
+
+    monkeypatch.setattr(app_mod, "create_transcriber", recording_create)
+    monkeypatch.setattr(jarvis, "tts_speech_stream",
+                        lambda text, settings, out_path, append=False, on_chunk=None: out_path.write_bytes(b"x"))
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True, jarvis_ref_audio=str(tmp_path / "s.wav"),
+                 jarvis_answer_cmd="printf 'ok.'", asr_language="auto")
+    with TestClient(create_app(s, background=False)) as client:
+        r = client.post("/api/jarvis/call",
+                        files={"file": ("m.wav", wav(), "audio/wav")}, data={"history": "[]"})
+    assert r.status_code == 200
+    assert "de" in modes  # Primeline (de) statt v3-auto fürs Gespräch
+
+
+def test_anruf_respektiert_explizite_asr_sprache(monkeypatch, tmp_path):
+    from koprotokoll import app as app_mod
+    modes = []
+
+    def recording_create(settings, mode=None):
+        modes.append(mode)
+        return RecordingTranscriber()
+
+    monkeypatch.setattr(app_mod, "create_transcriber", recording_create)
+    monkeypatch.setattr(jarvis, "tts_speech_stream",
+                        lambda text, settings, out_path, append=False, on_chunk=None: out_path.write_bytes(b"x"))
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True, jarvis_ref_audio=str(tmp_path / "s.wav"),
+                 jarvis_answer_cmd="printf 'ok.'", asr_language="en")
+    with TestClient(create_app(s, background=False)) as client:
+        client.post("/api/jarvis/call",
+                    files={"file": ("m.wav", wav(), "audio/wav")}, data={"history": "[]"})
+    assert "en" in modes and "de" not in modes

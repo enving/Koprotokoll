@@ -741,7 +741,12 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             validate_audio(data)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        return StreamingResponse(call_events(data, select_transcriber(default_mode), source, conversation),
+        # Anruf ist deutsch: Parakeet v3 (auto) gab deutsches Gesprochenes teils als Englisch
+        # aus (Mitschnitt 29.11.: „…keinen Zugang zu meinen Repositories“ → „I don't ask the two
+        # bouts to mine repositories“). Deshalb im Auto-Modus Primeline (de) fürs Gespräch;
+        # eine explizit konfigurierte Sprache (KOPROTOKOLL_ASR_LANGUAGE) gewinnt.
+        call_language = "de" if s.asr_language == "auto" else None
+        return StreamingResponse(call_events(data, select_transcriber(call_language), source, conversation),
                                  media_type="text/event-stream",
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
