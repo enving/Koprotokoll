@@ -27,7 +27,8 @@ def test_kurzbefehl_oeffnet_die_anrufseite_ohne_schluessel():
     actions = workflow['WFWorkflowActions']
     assert len(actions) == 1
     assert actions[0]['WFWorkflowActionIdentifier'] == 'is.workflow.actions.openurl'
-    link = actions[0]['WFWorkflowActionParameters']['WFXMLink']
+    # iOS bildet nur WFURL auf das URL-Feld ab (nicht WFXMLink — sonst "Keine URL angegeben").
+    link = actions[0]['WFWorkflowActionParameters']['WFURL']
     assert link['WFSerializationType'] == 'WFTextTokenString'
     assert link['Value']['string'] == 'https://mac.example.ts.net:8444/anruf.html'
     # Kein Schlüssel und keine Aufnahmeaktion: alles Empfindliche bleibt in der Seite.

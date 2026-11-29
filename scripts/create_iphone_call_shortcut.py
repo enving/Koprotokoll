@@ -23,7 +23,9 @@ def create_shortcut(call_url: str) -> dict:
                 'WFWorkflowActionParameters': parameters}
 
     actions = [
-        action('openurl', {'WFXMLink': {
+        # Parameter heisst WFURL (wie bei downloadurl) — WFXMLink wird von iOS ignoriert
+        # und liesse das URL-Feld der Aktion leer ("Keine URL angegeben").
+        action('openurl', {'WFURL': {
             'WFSerializationType': 'WFTextTokenString',
             'Value': {'string': call_url},
         }}),
