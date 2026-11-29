@@ -90,6 +90,12 @@ class Settings:
     # wav statt mp3: Mistral liefert mp3 ohne Xing/ID3-Header — iOS „Sound abspielen“ spielt
     # solche Dateien nicht zuverlässig ab; wav hat immer einen sauberen Header.
     jarvis_tts_format: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TTS_FORMAT", "wav"))
+    # Satzweises Streaming (LLM stream=true → pro Satz TTS an die wachsende Datei + SSE-Events).
+    # Default AUS: kein Cloud-Zwang per Default, Opt-in über KOPROTOKOLL_JARVIS_STREAM=1.
+    jarvis_stream: bool = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_STREAM", "0") != "0")
+    # Realtime: LLM-Stream direkt in die Voxtral-Realtime-WS (erstes Audio während 1. Satz,
+    # braucht optionales Paket websockets). Default AUS, Fallback ist das HTTP-Streaming.
+    jarvis_realtime: bool = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_REALTIME", "0") != "0")
     jarvis_timeout: float = field(default_factory=lambda: float(_env("KOPROTOKOLL_JARVIS_TIMEOUT", "120")))
 
     # Google-Integration (Kalender + Gmail) – OAuth-Client aus der Google Cloud Console.

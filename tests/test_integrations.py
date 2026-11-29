@@ -1500,3 +1500,57 @@ def test_target_detected_from_voice(client, tmp_path, monkeypatch):
                      data={"target": "Kanal"})
     m3 = wait_done(client, r3.json()["id"])
     assert m3["meta"]["target"] == "Kanal" and m3["meta"]["target_source"] == "manual"
+
+
+# --------------------------------------------------------------------------- Assistent-Hook: SSE-Streaming (Issue #71)
+def test_jarvis_stream_sse_fertiger_job(tmp_path):
+    """Fertiger Job: Der SSE-Endpunkt liefert sofort ein done-Event mit dem Ergebnis."""
+    c = make_client(tmp_path, jarvis_enabled=True)
+    out = tmp_path / "jarvis"
+    out.mkdir()
+    (out / "5.json").write_text(json.dumps({"meeting_id": 5, "status": "ok", "answer": "Fertig",
+                                            "audio": "5.wav", "streamed": True}))
+    r = c.get("/api/jarvis/stream/5")
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/event-stream")
+    ev = json.loads(r.text.split("data: ", 1)[1].strip())
+    assert ev["type"] == "done" and ev["answer"] == "Fertig" and ev["meeting_id"] == 5
+
+
+def test_jarvis_stream_sse_live_events(tmp_path):
+    """Laufender Job: Events (start/text/audio/done), die der Pipeline-Thread publiziert,
+    kommen als SSE-Stream an."""
+    from koprotokoll import jarvis
+    c = make_client(tmp_path, jarvis_enabled=True)
+
+    def pub():
+        for _ in range(200):  # warten, bis der Endpunkt subscribed hat
+            if jarvis._subs.get(6):
+                break
+            time.sleep(0.05)
+        jarvis.publish(6, {"type": "start", "meeting_id": 6, "realtime": False})
+        jarvis.publish(6, {"type": "text", "text": "Hallo. "})
+        jarvis.publish(6, {"type": "audio", "b64": base64.b64encode(b"PCM").decode()})
+        jarvis.publish(6, {"type": "done", "meeting_id": 6, "status": "ok", "answer": "Hallo."})
+
+    t = threading.Thread(target=pub)
+    t.start()
+    events = []
+    with c.stream("GET", "/api/jarvis/stream/6?wait=20") as r:
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("text/event-stream")
+        for line in r.iter_lines():
+            if line.startswith("data:"):
+                events.append(json.loads(line[5:].strip()))
+            if events and events[-1].get("type") in ("done", "error", "timeout"):
+                break
+    t.join(timeout=5)
+    assert [e["type"] for e in events] == ["start", "text", "audio", "done"]
+    assert base64.b64decode(events[2]["b64"]) == b"PCM"
+
+
+def test_jarvis_stream_sse_deaktiviert(tmp_path):
+    c = make_client(tmp_path)  # KOPROTOKOLL_JARVIS default 0
+    r = c.get("/api/jarvis/stream/5")
+    assert r.status_code == 400
+    assert "deaktiviert" in r.json()["detail"]

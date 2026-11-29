@@ -10,11 +10,13 @@ Wissensgraph-CLI), das nur lokal konfiguriert wird. TTS nur mit jarvis_voice_id.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import re
 import shlex
 import subprocess
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -23,6 +25,37 @@ from .config import Settings
 from .summarize import LLM, NoRedirect
 
 log = logging.getLogger(__name__)
+
+# Event-Bus für SSE-Clients (GET /api/jarvis/stream/{meeting_id}): pro Meeting eine Liste
+# (Event-Loop, Queue). publish() ist aus dem Pipeline-Thread aufrufbar (call_soon_threadsafe).
+_subs: dict[int, list] = {}
+_subs_lock = threading.Lock()
+
+
+def subscribe(meeting_id: int, loop, queue) -> None:
+    with _subs_lock:
+        _subs.setdefault(meeting_id, []).append((loop, queue))
+
+
+def unsubscribe(meeting_id: int, loop, queue) -> None:
+    with _subs_lock:
+        subs = _subs.get(meeting_id)
+        if subs and (loop, queue) in subs:
+            subs.remove((loop, queue))
+            if not subs:
+                _subs.pop(meeting_id, None)
+
+
+def publish(meeting_id: int, event: dict) -> None:
+    """Event an alle SSE-Wartenden eines Meetings; aus jedem Thread sicher aufrufbar."""
+    with _subs_lock:
+        subs = list(_subs.get(meeting_id, ()))
+    for loop, queue in subs:
+        try:
+            loop.call_soon_threadsafe(queue.put_nowait, event)
+        except RuntimeError:
+            pass  # Loop bereits geschlossen (Client weg)
+
 
 SYSTEM_PROMPT = (
     "Du bist ein persönlicher Sprachassistent. Antworte kurz, direkt und auf Deutsch. "
@@ -128,18 +161,20 @@ def tts_speech(answer: str, settings: Settings, out_path: Path) -> Path:
     return out_path
 
 
-def tts_speech_stream(answer: str, settings: Settings, out_path: Path) -> Path:
-    """TTS mit stream=true (SSE): speech.audio.delta-Events chunkweise als mp3 in out_path
-    schreiben und nach jedem Chunk flushen — Datei ist ab dem ersten Chunk abspielbar."""
-    import base64
+def tts_speech_stream(answer: str, settings: Settings, out_path: Path, append: bool = False,
+                      on_chunk=None) -> Path:
+    """TTS mit stream=true (SSE): speech.audio.delta-Events chunkweise in out_path schreiben,
+    nach jedem Chunk flushen. append=True hängt an eine wachsende Datei (satzweises Streaming).
+    on_chunk(bytes) wird nach jedem geschriebenen Audio-Chunk gefeuert (SSE-Event-Bus)."""
     body = build_tts_body(answer, settings, _ref_audio_b64(settings))
     body["stream"] = True
     req = urllib.request.Request(
         settings.llm_base_url.rstrip("/") + "/audio/speech",
         data=json.dumps(body).encode(), headers=_tts_headers(settings, "text/event-stream"), method="POST",
     )
+    mode = "ab" if append else "wb"
     with urllib.request.build_opener(NoRedirect).open(req, timeout=settings.jarvis_timeout) as r, \
-            open(out_path, "wb") as f:
+            open(out_path, mode) as f:
         for raw in r:
             line = raw.decode(errors="replace").strip()
             if not line.startswith("data:"):
@@ -152,13 +187,133 @@ def tts_speech_stream(answer: str, settings: Settings, out_path: Path) -> Path:
             except ValueError:
                 continue
             if ev.get("type") == "speech.audio.delta" and ev.get("audio_data"):
-                f.write(base64.b64decode(ev["audio_data"]))
+                chunk = base64.b64decode(ev["audio_data"])
+                f.write(chunk)
                 f.flush()
+                if on_chunk:
+                    on_chunk(chunk)
     return out_path
+
+
+def realtime_tts(llm: LLM, system: str, user: str, settings: Settings, out_path: Path,
+                 on_text=None, on_audio=None):
+    """Voxtral Realtime-WS: LLM-Antwort streamen, pro Satz input_text.append+flush, Audio-Deltas
+    sammeln und als wav (mit Header) schreiben. Liefert (answer, first_audio_s).
+    on_text(satz)/on_audio(bytes) feuern pro Chunk (SSE-Event-Bus)."""
+    import asyncio
+    import wave
+
+    try:
+        import websockets
+    except ImportError as e:
+        raise RuntimeError("Realtime-WS braucht das optionale Paket 'websockets' "
+                           "(pip install websockets)") from e
+
+    async def run():
+        base = settings.llm_base_url.replace("https://", "wss://").replace("http://", "ws://").rstrip("/")
+        url = f"{base}/audio/speech/realtime?model={settings.jarvis_tts_model}"
+        headers = {}
+        if settings.llm_api_key and settings.llm_api_key != "local":
+            headers["Authorization"] = f"Bearer {settings.llm_api_key}"
+        t0 = time.time()
+        first = None
+        parts = []
+        pcm = bytearray()
+        try:
+            # websockets >= 14: additional_headers; ältere Versionen: extra_headers
+            connector = websockets.connect(url, additional_headers=headers, open_timeout=30)
+        except TypeError:
+            connector = websockets.connect(url, extra_headers=headers, open_timeout=30)
+        async with connector as ws:
+            msg = json.loads(await ws.recv())
+            if msg.get("type") != "session.created":
+                raise RuntimeError(f"WS: unerwartet {msg.get('type')}")
+            sess = {"response_format": "pcm"}
+            if settings.jarvis_voice_id:
+                sess["voice"] = settings.jarvis_voice_id
+            elif _ref_audio_b64(settings):
+                sess["ref_audio"] = _ref_audio_b64(settings)
+            await ws.send(json.dumps({"type": "session.update", "session": sess}))
+            msg = json.loads(await ws.recv())
+            if msg.get("type") == "error":
+                raise RuntimeError(msg["error"].get("message", "session.update abgelehnt"))
+            for satz in iter_sentences(chat_stream(llm, system, user)):
+                parts.append(satz)
+                if on_text:
+                    on_text(satz)
+                await ws.send(json.dumps({"type": "input_text.append", "text": satz}))
+                await ws.send(json.dumps({"type": "input_text.flush"}))
+                while True:
+                    m = json.loads(await ws.recv())
+                    if m["type"] == "speech.audio.delta":
+                        data = base64.b64decode(m["audio_data"])
+                        if first is None:
+                            first = time.time() - t0
+                        pcm += data
+                        if on_audio:
+                            on_audio(data)
+                    elif m["type"] == "speech.audio.done":
+                        break
+                    elif m["type"] == "error":
+                        raise RuntimeError(m["error"].get("message", "TTS-Fehler"))
+            await ws.send(json.dumps({"type": "input_text.end"}))
+        with wave.open(str(out_path), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(24000)  # Voxtral-Default
+            w.writeframes(bytes(pcm))
+        return "".join(parts), first
+
+    return asyncio.run(run())
 
 
 def meeting_text(db, meeting_id: int) -> str:
     return " ".join(s.get("text", "") for s in db.get_segments(meeting_id)).strip()
+
+
+def iter_sentences(chunks) -> "object":
+    """Text-Chunks zu Sätzen puffern (Satzende . ! ? …); Rest am Ende."""
+    buf = ""
+    for chunk in chunks:
+        buf += chunk
+        while True:
+            m = re.search(r"[.!?…]\s", buf)
+            if not m:
+                break
+            yield buf[: m.end()]
+            buf = buf[m.end():]
+    if buf.strip():
+        yield buf
+
+
+def chat_stream(llm: LLM, system: str, user: str):
+    """LLM-Antwort als SSE streamen (chat/completions stream=true), liefert Text-Chunks."""
+    body = {
+        "model": llm.s.llm_model,
+        "temperature": 0.2,
+        "stream": True,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+    }
+    req = urllib.request.Request(
+        llm.s.llm_base_url.rstrip("/") + "/chat/completions",
+        data=json.dumps(body).encode(), headers={**llm._headers(), "Accept": "text/event-stream"},
+        method="POST",
+    )
+    with urllib.request.build_opener(NoRedirect).open(req, timeout=llm.s.llm_timeout) as r:
+        for raw in r:
+            line = raw.decode(errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                ev = json.loads(payload)
+            except ValueError:
+                continue
+            delta = (ev.get("choices") or [{}])[0].get("delta", {})
+            if delta.get("content"):
+                yield delta["content"]
 
 
 def run_meeting(db, meeting_id: int, llm: LLM, settings: Settings, out_dir: Path) -> dict:
@@ -175,6 +330,50 @@ def run_meeting(db, meeting_id: int, llm: LLM, settings: Settings, out_dir: Path
     context = build_context(settings.jarvis_context_cmd, settings.jarvis_timeout)
     message = build_user_message(question, context)
     answer = command_answer(settings.jarvis_answer_cmd, message, settings.jarvis_timeout)
+    tts_on = bool(settings.jarvis_voice_id or settings.jarvis_ref_audio)
+    if not answer and settings.jarvis_stream and tts_on and isinstance(llm, LLM):
+        # Streaming: LLM-Antwort chunkweise, Audio wächst mit — erstes Audio nach ~1 s.
+        # Jeder Chunk geht zusätzlich als Event an SSE-Clients (GET /api/jarvis/stream/{id}).
+        def audio_ev(data: bytes) -> dict:
+            return {"type": "audio", "b64": base64.b64encode(data).decode()}
+
+        ext = settings.jarvis_tts_format if settings.jarvis_tts_format in ("mp3", "wav") else "wav"
+        audio_path = out_dir / f"{meeting_id}.{ext}"
+        result = {"meeting_id": meeting_id, "status": "streaming", "trigger": hit,
+                  "question": question, "answer": "", "audio": audio_path.name,
+                  "streamed": True, "realtime": False, "ts": time.time()}
+        (out_dir / f"{meeting_id}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
+        publish(meeting_id, {"type": "start", "meeting_id": meeting_id,
+                             "realtime": bool(settings.jarvis_realtime)})
+        if settings.jarvis_realtime:
+            try:
+                answer, first_audio = realtime_tts(llm, SYSTEM_PROMPT, message, settings, audio_path,
+                                                   on_text=lambda t: publish(meeting_id, {"type": "text", "text": t}),
+                                                   on_audio=lambda b: publish(meeting_id, audio_ev(b)))
+                result["realtime"] = True
+                result["first_audio_s"] = round(first_audio, 2) if first_audio else None
+            except Exception as e:  # noqa: BLE001 – Fallback auf satzweises HTTP-Streaming
+                log.warning("jarvis: Realtime-WS fehlgeschlagen, Fallback HTTP-Stream: %s", e)
+                publish(meeting_id, {"type": "info",
+                                     "message": "Realtime-WS nicht erreichbar, Fallback auf HTTP-Streaming"})
+                answer = None
+        else:
+            answer = None
+        if answer is None:
+            parts = []
+            for satz in iter_sentences(chat_stream(llm, SYSTEM_PROMPT, message)):
+                parts.append(satz)
+                publish(meeting_id, {"type": "text", "text": satz})
+                tts_speech_stream(satz, settings, audio_path, append=True,
+                                  on_chunk=lambda b: publish(meeting_id, audio_ev(b)))
+            answer = "".join(parts)
+        result["answer"] = answer
+        result["status"] = "ok"
+        (out_dir / f"{meeting_id}.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
+        if meeting is not None:
+            db.update_meeting(meeting_id, meta={**meeting["meta"], "jarvis": result})
+        publish(meeting_id, {"type": "done", **result})
+        return result
     if not answer:
         answer = llm.chat(SYSTEM_PROMPT, message)
     result = {
@@ -223,6 +422,7 @@ def maybe_run(db, meeting_id: int, llm: LLM | None, settings: Settings, out_dir:
         return run_meeting(db, meeting_id, llm, settings, out_dir)
     except Exception as e:  # noqa: BLE001 – Pipeline darf nicht sterben
         log.warning("jarvis: Lauf fehlgeschlagen: %s", e)
+        publish(meeting_id, {"type": "error", "error": str(e)[:300]})
         meeting = db.get_meeting(meeting_id)
         result = {"meeting_id": meeting_id, "status": "error", "error": str(e)[:300], "ts": time.time()}
         if meeting is not None:
@@ -244,3 +444,7 @@ def list_jobs(out_dir: Path) -> list[dict]:
 def latest_job(out_dir: Path) -> dict | None:
     jobs = list_jobs(out_dir)
     return jobs[-1] if jobs else None
+
+
+def find_job(out_dir: Path, meeting_id: int) -> dict | None:
+    return next((j for j in list_jobs(out_dir) if j.get("meeting_id") == meeting_id), None)

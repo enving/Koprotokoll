@@ -11,3 +11,5 @@ playwright>=1.45
 mcp>=2
 # Optionale Zusatzpakete für die ICS-/CalDAV-Kalenderquellen (auch in
 # requirements-dev.txt): pip install icalendar recurring-ical-events
+# Optionaler Jarvis-Realtime-Modus (Voxtral-Realtime-WS, KOPROTOKOLL_JARVIS_REALTIME=1,
+# default aus): pip install websockets

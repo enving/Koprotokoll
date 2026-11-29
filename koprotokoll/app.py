@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 
 from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, UploadFile, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -759,6 +759,48 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             if _time.time() >= deadline:
                 raise HTTPException(404, "Keine Audio-Antwort für dieses Meeting")
             _time.sleep(2)
+
+    @api.get("/api/jarvis/stream/{meeting_id}", tags=["jarvis"])
+    async def jarvis_stream(meeting_id: int, wait: int = 300):
+        """SSE-Stream der Assistent-Antwort zu einem Meeting (Realtime-Modus): Events
+        start → text/audio (pro Chunk) → done (bzw. error/timeout). Ist der Job schon fertig,
+        kommt sofort ein done-Event mit dem gespeicherten Ergebnis. wait: maximale Wartezeit
+        in Sekunden (max 300), danach timeout-Event; alle 15 s ein Ping-Kommentar."""
+        import asyncio
+        import json as _json
+        from . import jarvis
+        if not s.jarvis_enabled:
+            raise HTTPException(400, "Assistent-Hook ist deaktiviert (KOPROTOKOLL_JARVIS=0)")
+        out_dir = s.data_dir / "jarvis"
+
+        async def events():
+            loop = asyncio.get_running_loop()
+            q = asyncio.Queue()
+            jarvis.subscribe(meeting_id, loop, q)
+            try:
+                job = jarvis.find_job(out_dir, meeting_id)
+                if job is not None and job.get("status") != "streaming":
+                    # Lauf bereits beendet (oder nie gestartet): gespeichertes Ergebnis sofort.
+                    yield f"data: {_json.dumps({'type': 'done', **job}, ensure_ascii=False)}\n\n"
+                    return
+                deadline = loop.time() + min(max(wait, 1), 300)
+                while True:
+                    try:
+                        ev = await asyncio.wait_for(q.get(), timeout=15)
+                    except asyncio.TimeoutError:
+                        if loop.time() >= deadline:
+                            yield f"data: {_json.dumps({'type': 'timeout'}, ensure_ascii=False)}\n\n"
+                            return
+                        yield ": ping\n\n"
+                        continue
+                    yield f"data: {_json.dumps(ev, ensure_ascii=False)}\n\n"
+                    if ev.get("type") in ("done", "error", "timeout"):
+                        return
+            finally:
+                jarvis.unsubscribe(meeting_id, loop, q)
+
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     @api.get("/api/labels", tags=["classification"])
     def get_labels():

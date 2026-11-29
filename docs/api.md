@@ -33,7 +33,7 @@ curl -H "Authorization: Bearer $KEY" -o aufnahme.wav "http://localhost:8000/api/
 | Bots | `POST/GET /api/bots`, `GET/DELETE /api/bots/{id}` |
 | Webhooks | `GET/POST /api/webhooks`, `DELETE /api/webhooks/{id}`, `POST /api/webhooks/{id}/test` |
 | Transkription (OpenAI-kompatibel) | `POST /v1/audio/transcriptions` |
-| Assistent-Hook („Jarvis“) | `GET /api/jarvis`, `GET /api/jarvis/latest`, `POST /api/jarvis/run/{id}`, `GET /api/jarvis/audio/latest`, `GET /api/jarvis/audio/{id}` |
+| Assistent-Hook („Jarvis“) | `GET /api/jarvis`, `GET /api/jarvis/latest`, `POST /api/jarvis/run/{id}`, `GET /api/jarvis/audio/latest`, `GET /api/jarvis/audio/{id}`, `GET /api/jarvis/stream/{id}` (SSE) |
 | Schlüssel | `GET/POST /api/keys`, `DELETE /api/keys/{id}`, `GET /api/tokens` (Schlüssel prüfen) |
 | Google | `GET/DELETE /api/integrations/google`, `PUT …/client`, `GET …/connect`, `PATCH …/settings`, `POST …/sync` |
 | Kalender-Quellen | `GET/POST /api/calendars`, `GET /api/calendars/presets`, `PATCH/DELETE /api/calendars/{id}`, `GET/POST /api/calendars/{id}/test`, `POST /api/calendars/sync` |
@@ -449,6 +449,16 @@ Voice-Cloning on the fly, Datei wird nie committet), `KOPROTOKOLL_JARVIS_TTS_MOD
 (default `voxtral-mini-tts-latest`), `KOPROTOKOLL_JARVIS_TIMEOUT`. TTS braucht eins von
 beiden: `voice` oder `ref_audio`.
 
+Realtime-Streaming (beide Schalter **default aus** — kein Cloud-Zwang per Default):
+`KOPROTOKOLL_JARVIS_STREAM=1` streamt die LLM-Antwort (`chat/completions` mit
+`stream=true`) satzweise und hängt pro Satz die TTS-Chunks an die wachsende Audio-Datei;
+`KOPROTOKOLL_JARVIS_REALTIME=1` füttert die Text-Deltas zusätzlich direkt in die
+Voxtral-Realtime-WS (`wss://…/audio/speech/realtime`, Events `speech.audio.delta`) —
+Audio beginnt, während der erste Satz noch generiert wird. Schlägt die WS fehl (z. B.
+Endpunkt nicht erreichbar oder Paket `websockets` nicht installiert,
+`pip install websockets`), greift automatisch der Fallback auf das satzweise
+HTTP-Streaming. Beide Modi feuern pro Chunk Events an SSE-Clients (siehe unten).
+
 Das Antwort-LLM ist der bereits konfigurierte Anbieter (`llm_base_url`/`llm_model`/
 `llm_api_key`) — lokal default Ollama, extern nur mit bestehender Bestätigung
 (`llm_external_confirmed`). Nichts setzt eine Cloud voraus.
@@ -487,11 +497,24 @@ Endpunkte (alle mit API-Schlüssel): `GET /api/jarvis` (Liste), `GET /api/jarvis
 `?wait=<sek>` (max 300) als Long-Poll: `latest` liefert erst einen Job, der während des
 Wartens neu entstanden ist, sonst 404 nach Timeout. Zusätzlich `?partial=1`: liefert die
 mp3-Datei sofort, sobald sie existiert — sie wächst während des TTS (Streaming, siehe unten).
+`GET /api/jarvis/stream/{meeting_id}` (SSE, `text/event-stream`) liefert die Antwort als
+Event-Stream — siehe nächster Absatz.
 
 **Streaming:** Die TTS-Antwort wird mit `stream=true` gegen `/v1/audio/speech` gerendert
-(SSE-Events `speech.audio.delta`, base64-Chunks werden progressiv in die mp3 geschrieben,
+(SSE-Events `speech.audio.delta`, base64-Chunks werden progressiv in die Datei geschrieben,
 Fallback auf non-streaming bei Fehler). Der Job-JSON hat währenddessen `status: "streaming"`,
 danach `status: "ok"` mit `streamed: true`. Gemessen: erstes Audio ca. 0,5 s nach TTS-Start.
+
+**SSE-Stream der Antwort** (`GET /api/jarvis/stream/{meeting_id}?wait=<sek>`, max 300;
+aktiviert mit `KOPROTOKOLL_JARVIS_STREAM=1` + TTS-Stimme): Während des Laufs feuert die
+Pipeline pro Chunk ein `data:`-Event — `start`, `text` (fertiger Satz, Feld `text`),
+`audio` (base64-Audio-Chunk, Feld `b64`), `info` (z. B. Fallback von Realtime-WS auf
+HTTP-Streaming) und abschließend `done` (mit dem kompletten Job: `answer`, `audio`,
+`streamed`, `realtime`, `first_audio_s`) bzw. `error`. Alle 15 s ein Ping-Kommentar
+(`: ping`), nach `wait` Sekunden ohne `done` ein `timeout`-Event. Ist der Job beim
+Verbinden schon fertig, kommt sofort ein `done`-Event mit dem gespeicherten Ergebnis.
+Beispiel-Client: `curl -N -H "Authorization: Bearer $KEY"
+http://localhost:8000/api/jarvis/stream/93`.
 
 Rückweg aufs iPhone: `python scripts/create_iphone_play_shortcut.py --endpoint
 https://<mac>.ts.net:8444/api/jarvis/audio/latest --output Jarvis-Antwort-abspielen.shortcut`
