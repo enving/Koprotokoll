@@ -65,15 +65,16 @@ def speech_text(sentence: str) -> str:
 
 def call_sentences(llm: LLM, message: str) -> Iterator[str]:
     settings = llm.s
+    command = settings.call_answer_cmd
     command_message = message
     if settings.jarvis_workdir:
         command_message += f"\n\nArbeitsverzeichnis dieses Gesprächs: {settings.jarvis_workdir}"
-    answer = jarvis.command_answer(settings.jarvis_answer_cmd, command_message, settings.jarvis_timeout,
+    answer = jarvis.command_answer(command, command_message, settings.jarvis_timeout,
                                    cwd=settings.jarvis_workdir or None)
     if answer:
         yield from jarvis.iter_sentences([answer])
     elif settings.llm_enabled:
-        if settings.jarvis_answer_cmd.strip():
+        if command.strip():
             yield "Der Arbeitsassistent hat keine Rückmeldung geliefert. "
         system = (
             f"{jarvis.SYSTEM_PROMPT}\n{jarvis.SPEAK_PROMPT}\n"

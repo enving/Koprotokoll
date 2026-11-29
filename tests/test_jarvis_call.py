@@ -179,6 +179,39 @@ def test_bereitschaft_mit_konfiguration(tmp_path):
     assert client.get("/api/jarvis/call").json() == {"ready": True}
 
 
+@pytest.mark.parametrize(("override", "expected"), [
+    (None, "Meeting."),
+    ("", "Sprachmodell."),
+    ("printf 'Anruf.'", "Anruf."),
+])
+def test_antwortkommando_laesst_sich_je_anruf_konfigurieren(
+    tmp_path, monkeypatch, override, expected,
+):
+    if override is None:
+        monkeypatch.delenv("KOPROTOKOLL_JARVIS_CALL_ANSWER_CMD", raising=False)
+    else:
+        monkeypatch.setenv("KOPROTOKOLL_JARVIS_CALL_ANSWER_CMD", override)
+    monkeypatch.setattr(jarvis, "chat_stream", lambda *args: iter(["Sprachmodell."]))
+    monkeypatch.setattr(jarvis, "tts_speech_stream",
+                        lambda text, settings, path: path.write_bytes(b"audio"))
+    monkeypatch.setattr("koprotokoll.jarvis_call.condition_wav", lambda path: None)
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True, llm_enabled=True,
+                 jarvis_ref_audio=str(tmp_path / "stimme.wav"),
+                 jarvis_answer_cmd="printf 'Meeting.'")
+    with TestClient(create_app(s, transcriber=FakeTranscriber(), llm=LLM(s), background=False)) as client:
+        response = client.post("/api/jarvis/call", files={"file": ("meldung.wav", wav(), "audio/wav")})
+        assert [e["text"] for e in events(response.text) if e["type"] == "text"] == [expected]
+        assert client.get("/api/jarvis/config").json()["answer_cmd_set"] is (override != "")
+    assert s.jarvis_answer_cmd == "printf 'Meeting.'"
+
+
+def test_anruf_ohne_antwortwerk_meldet_nicht_bereit(tmp_path, monkeypatch):
+    monkeypatch.setenv("KOPROTOKOLL_JARVIS_CALL_ANSWER_CMD", "")
+    with make_client(tmp_path, llm_enabled=False) as client:
+        response = client.get("/api/jarvis/call")
+    assert response.status_code == 503 and "Antwort-Konfiguration" in response.json()["detail"]
+
+
 # ------------------------------------------------------------------ Antwortstrom
 def test_wortmeldung_liefert_frage_saetze_und_audio(tmp_path, monkeypatch):
     def fake_tts(text, settings, out_path, append=False, on_chunk=None):

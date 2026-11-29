@@ -83,6 +83,9 @@ class Settings:
     jarvis_enabled: bool = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS", "0") != "0")
     jarvis_trigger: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TRIGGER", "jarvis"))
     jarvis_answer_cmd: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_ANSWER_CMD", ""))
+    # Leer erlaubt im Browser die direkte Modellantwort, ohne den Meeting-Hook umzustellen.
+    jarvis_call_answer_cmd: str | None = field(
+        default_factory=lambda: os.environ.get("KOPROTOKOLL_JARVIS_CALL_ANSWER_CMD"))
     jarvis_context_cmd: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_CONTEXT_CMD", ""))
     # Startverzeichnis (workdir) für den Antwort-Harness — z. B. ein Repo, in dem Agents starten.
     jarvis_workdir: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_WORKDIR", ""))
@@ -140,6 +143,12 @@ class Settings:
     llm_external_confirmed: bool = False
     llm_max_tokens: int | None = None
     llm_reasoning_effort: str | None = None
+
+    @property
+    def call_answer_cmd(self) -> str:
+        if self.jarvis_call_answer_cmd is not None:
+            return self.jarvis_call_answer_cmd
+        return self.jarvis_answer_cmd
 
     def __post_init__(self) -> None:
         path = self.data_dir / "llm-settings.json"

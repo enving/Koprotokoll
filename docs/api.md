@@ -534,7 +534,10 @@ erreichbar — Text bleibt lesbar), `error` (deutsche Meldung ohne Details) und 
 dem Grund (Jarvis aus, keine Stimme eingerichtet, externe Übertragung nicht bestätigt).
 Voraussetzungen wie beim Assistent-Hook: `KOPROTOKOLL_JARVIS=1`, Stimme
 (`KOPROTOKOLL_JARVIS_VOICE_ID` oder `KOPROTOKOLL_JARVIS_REF_AUDIO`) und Antwort-Konfiguration
-(LLM oder `KOPROTOKOLL_JARVIS_ANSWER_CMD`). Der API-Schlüssel wird einmalig in der Seite
+(LLM oder Antwort-Kommando). `KOPROTOKOLL_JARVIS_CALL_ANSWER_CMD` setzt das Kommando
+für den Browseranruf. Ist die Variable leer, antwortet das konfigurierte Sprachmodell
+direkt. Fehlt die Variable, gilt auch im Anruf `KOPROTOKOLL_JARVIS_ANSWER_CMD`.
+Der API-Schlüssel wird einmalig in der Seite
 abgelegt (Browser-Speicher, gleicher Ablageort wie die Haupt-Oberfläche). Nach erfolgreicher
 Schlüsselprüfung und beim Öffnen der Einstellungen lädt die Anrufseite den gespeicherten Pfad.
 

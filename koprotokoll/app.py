@@ -711,7 +711,7 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             raise HTTPException(503, "Jarvis ist deaktiviert (KOPROTOKOLL_JARVIS=0).")
         if not (s.jarvis_voice_id or s.jarvis_ref_audio):
             raise HTTPException(503, "Für Jarvis ist noch keine Stimme eingerichtet.")
-        if not isinstance(llm, LLM) or not (s.llm_enabled or s.jarvis_answer_cmd):
+        if not isinstance(llm, LLM) or not (s.llm_enabled or s.call_answer_cmd):
             raise HTTPException(503, "Für Jarvis ist noch keine Antwort-Konfiguration eingerichtet.")
         source = llm.snapshot()
         if external_llm(source.s.llm_base_url) and not source.s.llm_external_confirmed:
@@ -762,7 +762,7 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             voice = {"type": "none"}
         return {"workdir": s.jarvis_workdir,
                 "context_cmd_set": bool(s.jarvis_context_cmd),
-                "answer_cmd_set": bool(s.jarvis_answer_cmd),
+                "answer_cmd_set": bool(s.call_answer_cmd),
                 "tts_model": s.jarvis_tts_model,
                 "voice": voice}
 
