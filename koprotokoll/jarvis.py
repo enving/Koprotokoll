@@ -160,14 +160,21 @@ def _ref_audio_b64(settings: Settings) -> str | None:
 
 
 def tts_speech(answer: str, settings: Settings, out_path: Path) -> Path:
-    """Antwort per TTS (audio/speech) als mp3 speichern. Stimme ODER lokales Referenz-Audio."""
+    """Antwort per TTS (audio/speech) speichern. Stimme ODER lokales Referenz-Audio.
+
+    Ohne stream=true antwortet Voxtral als JSON {"audio_data": base64} — unabhängig vom
+    Accept-Header. Das JSON wird dekodiert, sonst landet JSON-Rohtext im Audio-File."""
     body = build_tts_body(answer, settings, _ref_audio_b64(settings))
     req = urllib.request.Request(
         settings.llm_base_url.rstrip("/") + "/audio/speech",
         data=json.dumps(body).encode(), headers=_tts_headers(settings, "audio/mpeg"), method="POST",
     )
     with urllib.request.build_opener(NoRedirect).open(req, timeout=settings.jarvis_timeout) as r:
-        out_path.write_bytes(r.read())
+        data = r.read()
+        ctype = r.headers.get("Content-Type", "")
+    if "json" in ctype.lower() or data[:1] == b"{":
+        data = base64.b64decode(json.loads(data)["audio_data"])
+    out_path.write_bytes(data)
     return out_path
 
 
