@@ -100,6 +100,44 @@ $("#key-form").addEventListener("submit", (e) => {
   checkReady();
 });
 
+// ---------------------------------------------------------------- Einstellungen (workdir, Stimme)
+async function loadJarvisConfig() {
+  const info = $("#jarvis-config-info");
+  try {
+    const res = await api("/api/jarvis/config");
+    if (!res.ok) throw new Error(String(res.status));
+    const cfg = await res.json();
+    $("#workdir-input").value = cfg.workdir || "";
+    const voice = cfg.voice?.type === "ref_audio" ? `Referenz-Audio ${cfg.voice.file}`
+      : cfg.voice?.type === "voice_id" ? `Stimmen-ID ${cfg.voice.id}` : "keine";
+    info.textContent = `Stimme: ${voice} · Kontext-Kommando: ${cfg.context_cmd_set ? "gesetzt" : "nein"} · ` +
+      `Antwort-Kommando: ${cfg.answer_cmd_set ? "gesetzt" : "nein (Sprachmodell)"}`;
+  } catch {
+    info.textContent = "Konfiguration nicht erreichbar.";
+  }
+}
+
+$("#workdir-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const input = $("#workdir-input");
+  try {
+    const res = await api("/api/jarvis/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ workdir: input.value.trim() }),
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.detail || `Server antwortet mit ${res.status}.`);
+    }
+    const saved = await res.json();
+    input.value = saved.workdir || "";
+    notice("Startverzeichnis gespeichert.");
+  } catch (err) {
+    notice(err.message || "Speichern fehlgeschlagen.", true);
+  }
+});
+
 // ---------------------------------------------------------------- WAV (Mono, 16 Bit)
 function encodeWav(blocks, sampleRate) {
   const frames = blocks.reduce((n, b) => n + b.length, 0);
@@ -290,3 +328,4 @@ callBtn.addEventListener("click", async () => {
 });
 
 checkReady();
+loadJarvisConfig();

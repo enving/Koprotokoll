@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
 import re
@@ -73,6 +74,10 @@ class CorrectionIn(BaseModel):
     enabled: bool = False
     model: str = ""
     vocabulary: list[str] = []
+
+
+class JarvisSettingsIn(BaseModel):
+    workdir: str = ""  # Startverzeichnis des Antwort-Harness; leer = nicht gesetzt
 
 
 class TranscriptVersionIn(BaseModel):
@@ -739,6 +744,57 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         return StreamingResponse(call_events(data, select_transcriber(default_mode), source, conversation),
                                  media_type="text/event-stream",
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+    @api.get("/api/jarvis/config", tags=["jarvis"])
+    def jarvis_config():
+        """Anruf-Konfiguration ohne Schlüsselmaterial: Stimme, Kontext, Startverzeichnis."""
+        if s.jarvis_ref_audio:
+            voice = {"type": "ref_audio", "file": s.jarvis_ref_audio}
+        elif s.jarvis_voice_id:
+            voice = {"type": "voice_id", "id": s.jarvis_voice_id}
+        else:
+            voice = {"type": "none"}
+        return {"workdir": s.jarvis_workdir,
+                "context_cmd_set": bool(s.jarvis_context_cmd),
+                "answer_cmd_set": bool(s.jarvis_answer_cmd),
+                "voice": voice}
+
+    @api.post("/api/jarvis/settings", tags=["jarvis"])
+    def jarvis_save_settings(body: JarvisSettingsIn):
+        """Startverzeichnis (workdir) für den Antwort-Harness setzen; bleibt gespeichert."""
+        workdir = (body.workdir or "").strip()
+        if workdir:
+            path = Path(workdir).expanduser()
+            if not path.is_dir():
+                raise HTTPException(400, "Der Pfad existiert nicht oder ist kein Verzeichnis.")
+            workdir = str(path)
+        s.save_jarvis_settings({"workdir": workdir})
+        return {"workdir": s.jarvis_workdir}
+
+    @api.get("/api/jarvis/calls", tags=["jarvis"])
+    def jarvis_calls():
+        """Gespeicherte Anruf-Wortmeldungen (neueste zuerst, max. 50)."""
+        calls_dir = s.data_dir / "jarvis" / "calls"
+        out = []
+        if calls_dir.is_dir():
+            for path in sorted(calls_dir.glob("*.json"), reverse=True)[:50]:
+                try:
+                    record = json.loads(path.read_text())
+                except (OSError, ValueError):
+                    continue
+                out.append({"name": path.name, "ts": record.get("ts"),
+                            "question": record.get("question", ""), "answer": record.get("answer", "")})
+        return {"calls": out}
+
+    @api.get("/api/jarvis/calls/{name}", tags=["jarvis"])
+    def jarvis_call_read(name: str):
+        """Eine gespeicherte Anruf-Wortmeldung komplett lesen."""
+        if not re.fullmatch(r"[0-9A-Za-z-]+\.json", name):
+            raise HTTPException(400, "Ungültiger Name.")
+        path = s.data_dir / "jarvis" / "calls" / name
+        if not path.is_file():
+            raise HTTPException(404, "Nicht gefunden.")
+        return json.loads(path.read_text())
 
     @api.get("/api/jarvis", tags=["jarvis"])
     def jarvis_jobs():

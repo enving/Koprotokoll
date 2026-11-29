@@ -33,7 +33,7 @@ curl -H "Authorization: Bearer $KEY" -o aufnahme.wav "http://localhost:8000/api/
 | Bots | `POST/GET /api/bots`, `GET/DELETE /api/bots/{id}` |
 | Webhooks | `GET/POST /api/webhooks`, `DELETE /api/webhooks/{id}`, `POST /api/webhooks/{id}/test` |
 | Transkription (OpenAI-kompatibel) | `POST /v1/audio/transcriptions` |
-| Assistent-Hook („Jarvis“) | `GET /api/jarvis`, `GET /api/jarvis/latest`, `POST /api/jarvis/run/{id}`, `GET /api/jarvis/audio/latest`, `GET /api/jarvis/audio/{id}`, `GET /api/jarvis/stream/{id}` (SSE), `GET/POST /api/jarvis/call` (Browser-Anruf) |
+| Assistent-Hook („Jarvis“) | `GET /api/jarvis`, `GET /api/jarvis/latest`, `POST /api/jarvis/run/{id}`, `GET /api/jarvis/audio/latest`, `GET /api/jarvis/audio/{id}`, `GET /api/jarvis/stream/{id}` (SSE), `GET/POST /api/jarvis/call`, `GET /api/jarvis/config`, `POST /api/jarvis/settings`, `GET /api/jarvis/calls`, `GET /api/jarvis/calls/{name}` (Browser-Anruf) |
 | Schlüssel | `GET/POST /api/keys`, `DELETE /api/keys/{id}`, `GET /api/tokens` (Schlüssel prüfen) |
 | Google | `GET/DELETE /api/integrations/google`, `PUT …/client`, `GET …/connect`, `PATCH …/settings`, `POST …/sync` |
 | Kalender-Quellen | `GET/POST /api/calendars`, `GET /api/calendars/presets`, `PATCH/DELETE /api/calendars/{id}`, `GET/POST /api/calendars/{id}/test`, `POST /api/calendars/sync` |
@@ -531,6 +531,25 @@ Voraussetzungen wie beim Assistent-Hook: `KOPROTOKOLL_JARVIS=1`, Stimme
 (`KOPROTOKOLL_JARVIS_VOICE_ID` oder `KOPROTOKOLL_JARVIS_REF_AUDIO`) und Antwort-Konfiguration
 (LLM oder `KOPROTOKOLL_JARVIS_ANSWER_CMD`). Der API-Schlüssel wird einmalig in der Seite
 abgelegt (Browser-Speicher, gleicher Ablageort wie die Haupt-Oberfläche).
+
+**Kontext und Startverzeichnis im Anruf:** Wie beim Meeting-Hook bekommt Jarvis auch im
+Anruf den Kontext aus `KOPROTOKOLL_JARVIS_CONTEXT_CMD` (z. B. `kompass`) in den Prompt.
+Zusätzlich `KOPROTOKOLL_JARVIS_WORKDIR`: Startverzeichnis (workdir), in dem der
+Antwort-Harness (`KOPROTOKOLL_JARVIS_ANSWER_CMD`) ausgeführt wird; beim LLM-Pfad steht der
+Pfad im System-Prompt. In der Oberfläche einstellbar auf der Anrufseite (Einstellungen →
+Startverzeichnis), gespeichert in `data/jarvis/settings.json` (Umgebungsvariable gewinnt).
+Damit liegen z. B. Kompass (Kontext) und agentic-os-digitalalchemisten (workdir) direkt auf dem Schirm.
+
+**Gesprächmitschnitt:** Jede beantwortete Wortmeldung wird unter `data/jarvis/calls/<zeitstempel>.json`
+abgelegt (`question`, `answer`, `ts`) und ist lesbar über `GET /api/jarvis/calls` (Liste, max. 50)
+und `GET /api/jarvis/calls/{name}`. Konfiguration (ohne Schlüssel) über `GET /api/jarvis/config`;
+workdir setzen über `POST /api/jarvis/settings` (`{"workdir": "/pfad/zum/repo"}`).
+
+**Stimme:** Ist `KOPROTOKOLL_JARVIS_REF_AUDIO` gesetzt, wird diese Datei per Voice-Cloning
+(Voxtral, Modell `KOPROTOKOLL_JARVIS_TTS_MODEL`) als Stimme verwendet — die Stimme ist also
+*die Stimme aus der Referenzdatei*, nicht eine eingebaute Mistral-Stimme. Ohne ref_audio
+klingt `KOPROTOKOLL_JARVIS_VOICE_ID` (voreingestellte Stimme). Achtung: Ablage in `/tmp`
+überlebt keinen Neustart — Referenz-WAV besser im Datenordner lassen.
 
 Start vom iPhone: `python scripts/create_iphone_call_shortcut.py --call-url
 https://<mac>.ts.net:8444/anruf.html --output Jarvis-anrufen.shortcut` — der Kurzbefehl

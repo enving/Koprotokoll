@@ -188,3 +188,64 @@ def test_zu_grosse_aufnahme_wird_abgelehnt(tmp_path):
                         files={"file": ("meldung.wav", b"x" * (MAX_AUDIO_BYTES + 1), "audio/wav")},
                         data={"history": "[]"})
     assert r.status_code == 413
+
+
+# ------------------------------------------------------------------ Kontext, workdir, Persistenz
+def test_anruf_nimmt_kontext_und_speichert_die_wortmeldung(tmp_path, monkeypatch):
+    # „cat“ echoed die Nachricht: Kontext-Kommando und workdir müssen darin landen.
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True, jarvis_ref_audio=str(tmp_path / "stimme.wav"),
+                 jarvis_answer_cmd="cat", jarvis_context_cmd="printf 'KONTEXT123'",
+                 jarvis_workdir=str(tmp_path))
+    monkeypatch.setattr(jarvis, "tts_speech_stream",
+                        lambda text, settings, out_path, append=False, on_chunk=None: out_path.write_bytes(b"x"))
+    with TestClient(create_app(s, transcriber=FakeTranscriber(), llm=LLM(s), background=False)) as client:
+        r = client.post("/api/jarvis/call",
+                        files={"file": ("meldung.wav", wav(), "audio/wav")},
+                        data={"history": "[]"})
+        assert r.status_code == 200
+        texts = "".join(e.get("text", "") for e in events(r.text))
+        assert "KONTEXT123" in texts  # Kontext-Kommando landet im Prompt
+        # Persistenz: eine JSON-Datei unter data/jarvis/calls/
+        calls = list((tmp_path / "jarvis" / "calls").glob("*.json"))
+        assert len(calls) == 1
+        record = json.loads(calls[0].read_text())
+        assert record["question"].startswith("Guten Morgen")
+        assert "KONTEXT123" in record["answer"]
+        # API: Liste und Detail
+        listing = client.get("/api/jarvis/calls").json()["calls"]
+        assert len(listing) == 1 and listing[0]["name"] == calls[0].name
+        detail = client.get(f"/api/jarvis/calls/{calls[0].name}").json()
+        assert detail["answer"] == record["answer"]
+        assert client.get("/api/jarvis/calls/..%2Fsettings.json").status_code in (400, 404)
+
+
+def test_anruf_ohne_kontext_und_ohne_gespeicherte_datei_bei_fehler(tmp_path, monkeypatch):
+    monkeypatch.setattr("koprotokoll.jarvis_call.transcribe_upload",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("kaputt")))
+    with make_client(tmp_path) as client:
+        client.post("/api/jarvis/call", files={"file": ("m.wav", wav(), "audio/wav")}, data={"history": "[]"})
+    assert not (tmp_path / "jarvis" / "calls").exists() or not list((tmp_path / "jarvis" / "calls").glob("*.json"))
+
+
+def test_jarvis_config_und_settings_workdir(tmp_path):
+    with make_client(tmp_path, jarvis_workdir=str(tmp_path)) as client:
+        cfg = client.get("/api/jarvis/config").json()
+        assert cfg["workdir"] == str(tmp_path)
+        assert cfg["voice"]["type"] == "ref_audio" and cfg["voice"]["file"].endswith("stimme.wav")
+        # ungültiger Pfad wird abgelehnt
+        r = client.post("/api/jarvis/settings", json={"workdir": "/gibt/es/nicht-xyz"})
+        assert r.status_code == 400
+        # gültiger Pfad wird gespeichert und live übernommen
+        other = tmp_path / "repo"
+        other.mkdir()
+        assert client.post("/api/jarvis/settings", json={"workdir": str(other)}).json() == {"workdir": str(other)}
+        assert client.get("/api/jarvis/config").json()["workdir"] == str(other)
+    # Persistenz: neue Settings-Instanz liest data/jarvis/settings.json (Env nicht gesetzt)
+    monkeypatch_env = Settings(data_dir=tmp_path)
+    assert monkeypatch_env.jarvis_workdir == str(other)
+
+
+def test_jarvis_settings_leer_leert_workdir(tmp_path):
+    with make_client(tmp_path, jarvis_workdir=str(tmp_path)) as client:
+        assert client.post("/api/jarvis/settings", json={"workdir": "  "}).json() == {"workdir": ""}
+        assert client.get("/api/jarvis/config").json()["workdir"] == ""

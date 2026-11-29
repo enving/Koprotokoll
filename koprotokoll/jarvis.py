@@ -104,14 +104,17 @@ def build_user_message(question: str, context: str) -> str:
     return f"Frage: {question}"
 
 
-def command_answer(cmd: str, message: str, timeout: float) -> str:
-    """Lokal konfigurierten Harness ohne Shell aufrufen; Fehler erlauben den LLM-Rückfall."""
+def command_answer(cmd: str, message: str, timeout: float, cwd: str | None = None) -> str:
+    """Lokal konfigurierten Harness ohne Shell aufrufen; Fehler erlauben den LLM-Rückfall.
+
+    cwd ist das Startverzeichnis des Harness (KOPROTOKOLL_JARVIS_WORKDIR), falls gesetzt."""
     if not cmd.strip():
         return ""
     try:
         result = subprocess.run(
             shlex.split(cmd), input=message, capture_output=True, text=True,
             encoding="utf-8", timeout=timeout, check=False,
+            cwd=cwd or None,
         )
         if result.returncode == 0:
             return result.stdout.strip()
@@ -329,7 +332,8 @@ def run_meeting(db, meeting_id: int, llm: LLM, settings: Settings, out_dir: Path
     question = question_after(text, settings.jarvis_trigger) if hit else text
     context = build_context(settings.jarvis_context_cmd, settings.jarvis_timeout)
     message = build_user_message(question, context)
-    answer = command_answer(settings.jarvis_answer_cmd, message, settings.jarvis_timeout)
+    answer = command_answer(settings.jarvis_answer_cmd, message, settings.jarvis_timeout,
+                            cwd=settings.jarvis_workdir or None)
     tts_on = bool(settings.jarvis_voice_id or settings.jarvis_ref_audio)
     if not answer and settings.jarvis_stream and tts_on and isinstance(llm, LLM):
         # Streaming: LLM-Antwort chunkweise, Audio wächst mit — erstes Audio nach ~1 s.

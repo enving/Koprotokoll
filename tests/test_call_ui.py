@@ -78,3 +78,38 @@ def test_anrufseite_startet_und_beendet_das_gespraech(tmp_path, width):
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         browser.close()
         assert not errors
+
+
+def test_anrufseite_zeigt_einstellungen_und_speichert_workdir(tmp_path):
+    app = make_app(tmp_path, jarvis_enabled=True)
+    with TestClient(app) as client, sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=_chrome_path(), headless=True,
+                                     args=["--use-fake-device-for-media-stream",
+                                           "--use-fake-ui-for-media-stream"])
+        page = browser.new_page(viewport={"width": 390, "height": 900}, color_scheme="dark")
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def serve(route):
+            req = route.request
+            path = urlsplit(req.url).path
+            response = client.request(req.method, path, content=req.post_data_buffer or b"",
+                                      headers={"content-type": req.headers.get("content-type", "")})
+            route.fulfill(status=response.status_code, headers=dict(response.headers), body=response.content)
+
+        page.route("**/*", serve)
+        page.goto("http://127.0.0.1/anruf.html")
+        expect(page.locator("#call-status")).to_have_text("Bereit")
+        # Stimminfo aus /api/jarvis/config
+        expect(page.locator("#jarvis-config-info")).to_contain_text("Referenz-Audio")
+        # workdir speichern und wieder laden
+        page.locator("#settings-card").click()
+        page.locator("#workdir-input").fill(str(tmp_path))
+        page.locator("#workdir-form button[type='submit']").click()
+        expect(page.locator("#transcript .notice")).to_contain_text("gespeichert")
+        assert client.get("/api/jarvis/config").json()["workdir"] == str(tmp_path)
+        page.reload()
+        expect(page.locator("#call-status")).to_have_text("Bereit")
+        expect(page.locator("#workdir-input")).to_have_value(str(tmp_path))
+        browser.close()
+        assert not errors

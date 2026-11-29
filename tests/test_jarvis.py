@@ -84,6 +84,12 @@ def test_build_user_message():
     assert jarvis.build_user_message("Frage?", "") == "Frage: Frage?"
 
 
+def test_command_answer_startverzeichnis(tmp_path):
+    from pathlib import Path
+    assert jarvis.command_answer("pwd", "frage", 5, cwd=str(tmp_path)) == str(Path(tmp_path).resolve())
+    assert jarvis.command_answer("pwd", "frage", 5) != str(Path(tmp_path).resolve())
+
+
 def test_run_meeting_kein_trigger(tmp_path):
     s = make_settings(tmp_path, KOPROTOKOLL_JARVIS="1")
     db = FakeDB([{"text": "Hallo Welt"}])
