@@ -142,6 +142,10 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
         # Spoken-Style-Hinweis steht in der Nachricht selbst, damit auch der Harness
         # (KOPROTOKOLL_JARVIS_ANSWER_CMD, bekommt die Nachricht auf stdin) Klartext liefert.
         message = jarvis.SPEAK_PROMPT + "\n\n" + jarvis.build_user_message(user_text, context)
+        # Arbeitsverzeichnis nennen: 29.11. fragte der Harness trotz workdir „Wo liegt das
+        # Repository?“ — ohne expliziten Pfad im Prompt sucht er nicht in seinem cwd.
+        if settings.jarvis_workdir:
+            message += f"\n\nArbeitsverzeichnis dieses Gesprächs: {settings.jarvis_workdir}"
 
         with TemporaryDirectory(prefix="anruf-", dir=tmp_root) as tmp:
             audio_path = Path(tmp) / "antwort"

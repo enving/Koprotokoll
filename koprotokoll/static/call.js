@@ -297,9 +297,10 @@ async function answerTurn(wav) {
     if (err.name === "AbortError") return; // Barge-in oder Auflegen
     notice(err.message || "Jarvis konnte diese Wortmeldung nicht beantworten.", true);
   } finally {
-    // Barge-in hat inzwischen state="capture" gesetzt — das darf nicht überschrieben werden,
-    // sonst wird die unterbrechende Wortmeldung verworfen (29.11.: Unterbrechen ging nicht).
-    if (state !== "capture") {
+    // Nur aus Warte-/Sprechphase zurücksetzen — Barge-in (capture) und Auflegen (off)
+    // dürfen nicht überschrieben werden (29.11.: Unterbrechen ging nicht, App-Wechsel
+    // spielte im Hintergrund weiter).
+    if (state === "think" || state === "speak") {
       state = "listen";
       callBtn.classList.remove("listening");
       setStatus(ready ? "Bereit — sprich einfach" : "Bereit");
@@ -354,6 +355,18 @@ callBtn.addEventListener("click", async () => {
     catch (err) { notice(`Mikrofon nicht verfügbar: ${err.message || err}`, true); }
   } else endCall();
 });
+
+// App-Wechsel (iOS: anderer Tab/App, Bildschirm aus): Jarvis darf nicht weiterreden und
+// das Mikrofon darf nicht weiterlaufen — sofort auflegen. 29.11.: Tristan wechselte die App,
+// die Antwort spielte im Hintergrund weiter.
+function onHidden() {
+  if (document.hidden && state !== "off") {
+    endCall();
+    notice("App gewechselt — Gespräch beendet, Jarvis hört auf zu reden.");
+  }
+}
+document.addEventListener("visibilitychange", onHidden);
+window.addEventListener("pagehide", onHidden);
 
 checkReady();
 loadJarvisConfig();

@@ -65,7 +65,18 @@ def test_barge_in_und_sofort_ack_im_client_verankert():
     js = (Path(koprotokoll.__file__).parent / "static" / "call.js").read_text()
     assert 'state === "think"' in js      # Reden in der Wartephase startet sofort eine Aufnahme
     assert 'ev.type === "ack"' in js       # Ack-Event wird als Jarvis-Blase angezeigt
-    assert 'state !== "capture"' in js     # finally überschreibt Barge-in-capture nicht mehr
+    assert 'state !== "capture"' in js or 'state === "think" || state === "speak"' in js  # finally überschreibt Barge-in nicht
+
+
+def test_app_wechsel_beendet_gespraech_sofort():
+    # 29.11.: Tristan wechselte die App — Jarvis redete im Hintergrund weiter und das Mikrofon
+    # lief weiter. visibilitychange/pagehide müssen sofort endCall() auslösen.
+    import koprotokoll
+    js = (Path(koprotokoll.__file__).parent / "static" / "call.js").read_text()
+    assert 'document.addEventListener("visibilitychange"' in js
+    assert 'window.addEventListener("pagehide"' in js
+    assert "document.hidden" in js
+    assert "endCall();" in js
 
 
 def test_condition_wav_macht_leise_stimme_lauter(tmp_path):
