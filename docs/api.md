@@ -521,7 +521,8 @@ Sprachgespräch ohne neue Meetings. Der Browser erkennt die Sprechpausen, schick
 Wortmeldung als kurzes Mono-WAV (16 Bit, bis 30 s) an `POST /api/jarvis/call`
 (Formularfelder: `file`, `history` als JSON mit den letzten Wortmeldungen
 `[{"question": "…", "answer": "…"}]`, maximal 6) und spielt die Antwort satzweise ab,
-während sie entsteht. Beim Dazwischenreden stoppt der Browser den laufenden Ton und
+während sie entsteht. Der Startklick gibt das Audioelement für das Gespräch frei.
+Beim Dazwischenreden stoppt der Browser den laufenden Ton und
 verwirft gepufferte Sätze dieser Antwort. Die Antwort kommt als SSE-Ereignisstrom mit
 `question` (erkannte Frage, Feld `text`), `ack` (kurze Empfangsbestätigung, Feld `text`), `text` (Antwortsatz,
 Feld `text`), `audio` (WAV des Satzes, base64, Feld `b64`), `warning` (TTS gerade nicht
@@ -535,7 +536,7 @@ Voraussetzungen wie beim Assistent-Hook: `KOPROTOKOLL_JARVIS=1`, Stimme
 (`KOPROTOKOLL_JARVIS_VOICE_ID` oder `KOPROTOKOLL_JARVIS_REF_AUDIO`) und Antwort-Konfiguration
 (LLM oder `KOPROTOKOLL_JARVIS_ANSWER_CMD`). Der API-Schlüssel wird einmalig in der Seite
 abgelegt (Browser-Speicher, gleicher Ablageort wie die Haupt-Oberfläche). Nach erfolgreicher
-Schlüsselprüfung lädt die Anrufseite den gespeicherten Pfad und die übrigen Einstellungen.
+Schlüsselprüfung und beim Öffnen der Einstellungen lädt die Anrufseite den gespeicherten Pfad.
 
 **Kontext und Startverzeichnis im Anruf:** Wie beim Meeting-Hook bekommt Jarvis auch im
 Anruf den Kontext aus `KOPROTOKOLL_JARVIS_CONTEXT_CMD` (z. B. `kompass`) in den Prompt.

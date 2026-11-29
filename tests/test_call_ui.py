@@ -57,6 +57,24 @@ def test_anrufseite_startet_und_beendet_das_gespraech(tmp_path, width):
         page = browser.new_page(viewport={"width": width, "height": 1000}, color_scheme="dark")
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
+        page.add_init_script("""(() => {
+            let clickActive = false;
+            document.addEventListener("click", event => {
+                if (!event.target.closest("#btn-call")) return;
+                clickActive = true;
+                setTimeout(() => { clickActive = false; }, 0);
+            }, true);
+            window.playbackElements = new Set();
+            window.Audio = class {
+                async play() {
+                    this.unlocked ||= clickActive;
+                    if (!this.unlocked) throw new DOMException("Wiedergabe gesperrt", "NotAllowedError");
+                    playbackElements.add(this);
+                    setTimeout(() => this.onended?.(), 0);
+                }
+                pause() {}
+            };
+        })()""")
 
         def serve(route):
             req = route.request
@@ -72,6 +90,11 @@ def test_anrufseite_startet_und_beendet_das_gespraech(tmp_path, width):
         page.locator("#btn-call").click()
         expect(page.locator("#btn-call")).to_contain_text("Auflegen")
         expect(page.locator("#call-status")).to_have_text("Bereit — sprich einfach")
+        assert page.evaluate("""async () => {
+            await playSentence("AA==", new AbortController().signal);
+            await playSentence("AA==", new AbortController().signal);
+            return playbackElements.size;
+        }""") == 1
         page.locator("#btn-call").click()
         expect(page.locator("#btn-call")).to_contain_text("Gespräch starten")
         expect(page.locator("#call-status")).to_have_text("Beendet")
@@ -89,10 +112,16 @@ def test_anrufseite_zeigt_einstellungen_und_speichert_workdir(tmp_path):
         page = browser.new_page(viewport={"width": 390, "height": 900}, color_scheme="dark")
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
+        fail_first_config = True
 
         def serve(route):
+            nonlocal fail_first_config
             req = route.request
             path = urlsplit(req.url).path
+            if path == "/api/jarvis/config" and fail_first_config:
+                fail_first_config = False
+                route.fulfill(status=503, body="Vorübergehend nicht erreichbar")
+                return
             response = client.request(req.method, path, content=req.post_data_buffer or b"",
                                       headers={"content-type": req.headers.get("content-type", "")})
             route.fulfill(status=response.status_code, headers=dict(response.headers), body=response.content)
@@ -100,10 +129,9 @@ def test_anrufseite_zeigt_einstellungen_und_speichert_workdir(tmp_path):
         page.route("**/*", serve)
         page.goto("http://127.0.0.1/anruf.html")
         expect(page.locator("#call-status")).to_have_text("Bereit")
-        # Stimminfo aus /api/jarvis/config
-        expect(page.locator("#jarvis-config-info")).to_contain_text("Referenz-Audio")
-        # workdir speichern und wieder laden
+        expect(page.locator("#jarvis-config-info")).to_have_text("Konfiguration nicht erreichbar.")
         page.locator("#settings-card").click()
+        expect(page.locator("#jarvis-config-info")).to_contain_text("Referenz-Audio")
         page.locator("#workdir-input").fill(str(tmp_path))
         page.locator("#workdir-form button[type='submit']").click()
         expect(page.locator("#transcript .notice")).to_contain_text("gespeichert")

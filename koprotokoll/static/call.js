@@ -25,8 +25,10 @@ const transcript = $("#transcript");
 const statusEl = $("#call-status");
 const callBtn = $("#btn-call");
 const keyCard = $("#key-card");
+const settingsCard = $("#settings-card");
 
 let audioCtx = null;          // ein Kontext für Mikrofon und Wiedergabe
+let replyAudio = null;        // ein Wiedergabeelement pro Gespräch
 let micStream = null;
 let processor = null;         // ScriptProcessor: breiteste Safari-Unterstützung, läuft im Takt der Blöcke
 let state = "off";             // off | listen | capture | think | speak
@@ -110,7 +112,7 @@ $("#key-form").addEventListener("submit", (e) => {
 async function loadJarvisConfig() {
   const info = $("#jarvis-config-info");
   try {
-    const res = await api("/api/jarvis/config");
+    const res = await api("/api/jarvis/config", { cache: "no-store" });
     if (!res.ok) throw new Error(String(res.status));
     const cfg = await res.json();
     $("#workdir-input").value = cfg.workdir || "";
@@ -122,6 +124,10 @@ async function loadJarvisConfig() {
     info.textContent = "Konfiguration nicht erreichbar.";
   }
 }
+
+settingsCard.addEventListener("toggle", () => {
+  if (settingsCard.open && keyCard.hidden) loadJarvisConfig();
+});
 
 $("#workdir-form").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -230,26 +236,36 @@ function cleanText(s) {
   return s.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_`#>~[\]()]/g, "").replace(/\s+/g, " ").trim();
 }
 
+function primeReplyAudio() {
+  // Wiedergabe direkt beim Startklick freigeben. Safari prüft das pro Audio-Element.
+  const silence = encodeWav([new Float32Array(800)], 16000);
+  const url = URL.createObjectURL(new Blob([silence], { type: "audio/wav" }));
+  replyAudio = new Audio(url);
+  replyAudio.play().catch(() => {}).finally(() => URL.revokeObjectURL(url));
+}
+
 async function playSentence(b64, signal) {
   const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   // iOS Safari: Audio-Element mit Blob-URL statt decodeAudioData — das lieferte „Load failed“.
   const url = URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
-  const el = new Audio(url);
-  let stopPlayback;
+  const el = (replyAudio ??= new Audio());
+  let stopPlayback, finishPlayback;
   try {
     await new Promise((resolve, reject) => {
-      el.onended = resolve;
+      finishPlayback = resolve;
+      el.onended = finishPlayback;
       el.onerror = () => reject(new Error("Audio nicht ladbar"));
       stopPlayback = () => {
         el.pause();
         resolve();
       };
       signal.addEventListener("abort", stopPlayback, { once: true });
+      el.src = url;
       el.play().catch(reject);
     });
   } finally {
     signal.removeEventListener("abort", stopPlayback);
-    el.onended = el.onerror = null;
+    if (el.onended === finishPlayback) el.onended = el.onerror = null;
     URL.revokeObjectURL(url);
   }
 }
@@ -365,6 +381,7 @@ async function restartMic() {
 }
 
 async function startCall() {
+  primeReplyAudio();
   await setupMic();
   // MediaSession: iOS zeigt das Gespräch im Kontrollzentrum und pausiert nicht von selbst.
   if (navigator.mediaSession) {
@@ -383,6 +400,8 @@ async function startCall() {
 
 function endCall() {
   stopSpeaking(false);
+  replyAudio?.pause();
+  replyAudio = null;
   state = "off";
   if (processor) processor.onaudioprocess = null;
   processor?.disconnect();
