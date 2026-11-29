@@ -281,6 +281,21 @@ def test_transcription_save_meeting_keeps_audio_and_transcript_title(client, tmp
     assert len(client.get("/api/meetings").json()) == 1
 
 
+def test_meeting_list_shows_first_spoken_words_as_preview(client, tmp_path):
+    r = _transcribe(client, tmp_path, response_format="text", save_meeting="1", num_speakers="1")
+    mid = int(r.headers["x-koprotokoll-meeting"])
+    m = next(x for x in client.get("/api/meetings").json() if x["id"] == mid)
+    # Vorschau sind die ersten gesprochenen Wörter, auf 10 Wörter begrenzt
+    assert m["preview"] == "Guten Morgen zusammen, heute besprechen wir das Budget für das"
+    # Meeting ohne Segmente (noch in Arbeit) liefert leere Vorschau statt Absturz
+    from koprotokoll.db import Database
+    db = Database(tmp_path / "koprotokoll.sqlite3")
+    other = db.create_meeting("Läuft noch", "test")
+    db.update_meeting(other, status="transcribing", progress=0.4)
+    m2 = next(x for x in client.get("/api/meetings").json() if x["id"] == other)
+    assert m2["preview"] == ""
+
+
 def test_transcription_save_meeting_validates_speakers(client, tmp_path):
     r = _transcribe(client, tmp_path, save_meeting="1", num_speakers="0")
     assert r.status_code == 400 and "Sprecherzahl" in r.json()["detail"]
@@ -1445,3 +1460,97 @@ def test_caldav_request_drops_auth_on_cross_host_redirect():
     finally:
         target.shutdown()
         redirector.shutdown()
+
+
+# --------------------------------------------------------------------------- Ziel (Target)
+def test_upload_with_manual_target(client, tmp_path):
+    r = client.post("/api/meetings", files={"file": ("a.wav", wav_bytes(tmp_path, 1), "audio/wav")},
+                    data={"target": "Kompass"})
+    assert r.status_code == 201
+    mid = r.json()["id"]
+    m = client.get(f"/api/meetings/{mid}").json()
+    assert m["meta"]["target"] == "Kompass" and m["meta"]["target_source"] == "manual"
+    row = [x for x in client.get("/api/meetings").json() if x["id"] == mid][0]
+    assert row["target"] == "Kompass"
+    # ohne Ziel bleibt das Feld leer
+    r2 = client.post("/api/meetings", files={"file": ("b.wav", wav_bytes(tmp_path, 1), "audio/wav")})
+    assert r2.status_code == 201
+
+
+def test_target_detected_from_voice(client, tmp_path, monkeypatch):
+    import test_koprotokoll
+    monkeypatch.setattr(test_koprotokoll, "SCRIPT", [
+        (0.0, 0, "Kompass, bitte notiere: Der Launch ist am Freitag."),
+        (5.0, 0, "Alles klar, ich kümmere mich drum."),
+    ])
+    r = client.post("/api/meetings", files={"file": ("c.wav", wav_bytes(tmp_path, 1), "audio/wav")})
+    m = wait_done(client, r.json()["id"])
+    assert m["meta"]["target"] == "Kompass" and m["meta"]["target_source"] == "voice"
+
+    # „Kompass“ erst nach 20 s ist kein Ziel
+    monkeypatch.setattr(test_koprotokoll, "SCRIPT", [
+        (0.0, 0, "Hallo zusammen, willkommen."),
+        (60.0, 0, "Zum Kompass schicken wir das später."),
+    ])
+    r2 = client.post("/api/meetings", files={"file": ("d.wav", wav_bytes(tmp_path, 1), "audio/wav")})
+    m2 = wait_done(client, r2.json()["id"])
+    assert "target" not in m2["meta"]
+    # manuelles Ziel gewinnt gegenüber der Spracherkennung
+    r3 = client.post("/api/meetings", files={"file": ("e.wav", wav_bytes(tmp_path, 1), "audio/wav")},
+                     data={"target": "Kanal"})
+    m3 = wait_done(client, r3.json()["id"])
+    assert m3["meta"]["target"] == "Kanal" and m3["meta"]["target_source"] == "manual"
+
+
+# --------------------------------------------------------------------------- Assistent-Hook: SSE-Streaming (Issue #71)
+def test_jarvis_stream_sse_fertiger_job(tmp_path):
+    """Fertiger Job: Der SSE-Endpunkt liefert sofort ein done-Event mit dem Ergebnis."""
+    c = make_client(tmp_path, jarvis_enabled=True)
+    out = tmp_path / "jarvis"
+    out.mkdir()
+    (out / "5.json").write_text(json.dumps({"meeting_id": 5, "status": "ok", "answer": "Fertig",
+                                            "audio": "5.wav", "streamed": True}))
+    r = c.get("/api/jarvis/stream/5")
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/event-stream")
+    ev = json.loads(r.text.split("data: ", 1)[1].strip())
+    assert ev["type"] == "done" and ev["answer"] == "Fertig" and ev["meeting_id"] == 5
+
+
+def test_jarvis_stream_sse_live_events(tmp_path):
+    """Laufender Job: Events (start/text/audio/done), die der Pipeline-Thread publiziert,
+    kommen als SSE-Stream an."""
+    from koprotokoll import jarvis
+    c = make_client(tmp_path, jarvis_enabled=True)
+
+    def pub():
+        for _ in range(200):  # warten, bis der Endpunkt subscribed hat
+            if jarvis._subs.get(6):
+                break
+            time.sleep(0.05)
+        jarvis.publish(6, {"type": "start", "meeting_id": 6, "realtime": False})
+        jarvis.publish(6, {"type": "text", "text": "Hallo. "})
+        jarvis.publish(6, {"type": "audio", "b64": base64.b64encode(b"PCM").decode()})
+        jarvis.publish(6, {"type": "done", "meeting_id": 6, "status": "ok", "answer": "Hallo."})
+
+    t = threading.Thread(target=pub)
+    t.start()
+    events = []
+    with c.stream("GET", "/api/jarvis/stream/6?wait=20") as r:
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("text/event-stream")
+        for line in r.iter_lines():
+            if line.startswith("data:"):
+                events.append(json.loads(line[5:].strip()))
+            if events and events[-1].get("type") in ("done", "error", "timeout"):
+                break
+    t.join(timeout=5)
+    assert [e["type"] for e in events] == ["start", "text", "audio", "done"]
+    assert base64.b64decode(events[2]["b64"]) == b"PCM"
+
+
+def test_jarvis_stream_sse_deaktiviert(tmp_path):
+    c = make_client(tmp_path)  # KOPROTOKOLL_JARVIS default 0
+    r = c.get("/api/jarvis/stream/5")
+    assert r.status_code == 400
+    assert "deaktiviert" in r.json()["detail"]

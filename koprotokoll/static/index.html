@@ -23,9 +23,40 @@
     </form>
     <input id="global-search" type="search" placeholder="Alle Meetings durchsuchen …" autocomplete="off">
     <div id="search-results" hidden></div>
+    <details id="list-options">
+      <summary title="Sortierung und Filter für die Meeting-Liste">⚙ Sortieren &amp; Filtern</summary>
+      <div class="list-options">
+        <label for="sort-order">Sortieren
+          <select id="sort-order">
+            <option value="new">Neueste zuerst</option>
+            <option value="old">Älteste zuerst</option>
+            <option value="title">Titel A–Z</option>
+            <option value="duration">Längste zuerst</option>
+          </select>
+        </label>
+        <label for="filter-status">Anzeigen
+          <select id="filter-status">
+            <option value="all">Alle Meetings</option>
+            <option value="processing">In Verarbeitung</option>
+            <option value="done">Fertig</option>
+            <option value="error">Nur Fehler</option>
+          </select>
+        </label>
+        <label for="filter-label">Label
+          <select id="filter-label"></select>
+        </label>
+        <button id="classify-all" type="button"
+                title="Alle fertigen Meetings neu klassifizieren; bestehende Labels werden nur ergänzt">Alle neu klassifizieren</button>
+      </div>
+    </details>
     <div id="bot-live"></div>
+    <details id="upcoming-card" class="card">
+      <summary>Nächste Termine (7 Tage)</summary>
+      <ul id="upcoming-list-mobile" class="list"></ul>
+    </details>
     <div id="m-bulk" class="row small" hidden>
       <span id="m-bulk-count"></span>
+      <button id="m-bulk-done" title="Auswahl beenden">Fertig</button>
       <button id="m-bulk-delete" class="danger" title="Alle ausgewählten Meetings löschen">Ausgewählte löschen</button>
     </div>
     <nav id="meeting-list" aria-label="Meetings"></nav>
@@ -149,6 +180,7 @@
 
     <section id="meeting" hidden>
       <header class="meeting-head">
+        <button id="m-back" class="back-btn" title="Zurück zur Meeting-Liste" aria-label="Zurück zur Meeting-Liste">← Zurück</button>
         <div>
           <h1 id="m-title" contenteditable="true" spellcheck="false"></h1>
           <div id="m-meta" class="meta"></div>
@@ -165,6 +197,8 @@
             <option value="srt">Untertitel (.srt)</option>
             <option value="json">JSON</option>
           </select>
+          <button id="m-classify" type="button"
+                  title="Meeting neu klassifizieren (Label ergänzen; lokal, ohne LLM-Modell ggf. Heuristik)">Neu klassifizieren</button>
           <button id="m-delete" class="danger" title="Meeting löschen">Löschen</button>
         </div>
       </header>
@@ -244,6 +278,8 @@
         </select>
       </label>
       <p class="small muted">Für deutsche Aufnahmen „Deutsch“ wählen, bei mehreren Sprachen „Automatisch“.</p>
+      <label>Ziel (optional) <input id="up-target" placeholder="z. B. Kompass" autocomplete="off"></label>
+      <p class="small muted">Wohin die Aufnahme gehört – wird als Ziel markiert und kann auch am Anfang angesagt werden („Kompass …“).</p>
       <menu><button value="cancel" formnovalidate>Abbrechen</button><button class="primary" value="ok">Hochladen</button></menu>
     </form>
   </dialog>
@@ -252,6 +288,10 @@
     <form method="dialog" id="record-form">
       <h2>Aufnahme</h2>
       <label>Titel <input id="rec-title" placeholder="z. B. Team-Weekly"></label>
+      <label>Ziel (optional) <input id="rec-target" placeholder="z. B. Kompass" autocomplete="off"></label>
+      <p class="small muted">Wohin die Aufnahme gehört. Alternativ am Anfang der Aufnahme ansagen, z. B. „Kompass, …“ – wird automatisch erkannt.</p>
+      <p id="rec-duck-note" class="small muted" hidden>Nur auf dem iPhone: Laufende Wiedergabe (z. B. Musik) wird während der Aufnahme pausiert und danach fortgesetzt. Falls sie doch läuft (z. B. über AirPlay): kurz manuell pausieren.</p>
+      <p id="rec-duck-status" class="small" role="status" hidden></p>
       <label>Anzahl Sprecher
         <select id="rec-speakers" aria-describedby="rec-speakers-help">
           <option value="1">Nur ich (1 Person)</option>
@@ -292,6 +332,14 @@
         <button type="button" id="rec-start" class="primary">Start</button>
         <button type="button" id="rec-stop" class="primary" hidden>Stopp &amp; auswerten</button>
       </menu>
+    </form>
+  </dialog>
+
+  <dialog id="dlg-llm-setup">
+    <form method="dialog">
+      <h2>Sprachmodell einrichten</h2>
+      <div id="llm-setup-body" class="stack"></div>
+      <menu><button value="cancel" formnovalidate>Schließen</button></menu>
     </form>
   </dialog>
 

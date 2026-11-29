@@ -28,13 +28,28 @@ curl -H "Authorization: Bearer $KEY" -o aufnahme.wav "http://localhost:8000/api/
 | Bereich | Endpunkte |
 |---|---|
 | Meetings | `GET/POST /api/meetings`, `GET/PATCH/DELETE /api/meetings/{id}`, `POST /api/meetings/bulk-delete` (`{"ids": […]}` löscht mehrere auf einmal), `…/audio` (`?download=1` als Datei), `…/export`, `…/summarize`, `…/ask`, `…/bookmarks` |
-| Suche | `GET /api/search?q=` |
+| Suche | `GET /api/search?q=` (optional `&label=…` schränkt auf Meetings mit diesem Label ein) |
+| Klassifikation | `GET /api/labels`, `POST /api/meetings/{id}/classify`, `POST /api/meetings/classify-all` |
 | Bots | `POST/GET /api/bots`, `GET/DELETE /api/bots/{id}` |
 | Webhooks | `GET/POST /api/webhooks`, `DELETE /api/webhooks/{id}`, `POST /api/webhooks/{id}/test` |
 | Transkription (OpenAI-kompatibel) | `POST /v1/audio/transcriptions` |
+| Assistent-Hook („Jarvis“) | `GET /api/jarvis`, `GET /api/jarvis/latest`, `POST /api/jarvis/run/{id}`, `GET /api/jarvis/audio/latest`, `GET /api/jarvis/audio/{id}`, `GET /api/jarvis/stream/{id}` (SSE) |
 | Schlüssel | `GET/POST /api/keys`, `DELETE /api/keys/{id}`, `GET /api/tokens` (Schlüssel prüfen) |
 | Google | `GET/DELETE /api/integrations/google`, `PUT …/client`, `GET …/connect`, `PATCH …/settings`, `POST …/sync` |
 | Kalender-Quellen | `GET/POST /api/calendars`, `GET /api/calendars/presets`, `PATCH/DELETE /api/calendars/{id}`, `GET/POST /api/calendars/{id}/test`, `POST /api/calendars/sync` |
+
+`GET /api/meetings` liefert pro Meeting `id`, `title`, `created_at`, `duration`, `status`,
+`progress`, `error` und zusätzlich `preview` – die ersten gesprochenen Wörter des Transkripts
+(max. 10 Wörter, leer solange die Aufnahme noch verarbeitet wird), die die Oberfläche in der
+Meeting-Liste anzeigt – sowie `labels` (Klassifikations-Labels des Meetings). Mit
+`?label=meeting` liefert die Liste nur Meetings mit diesem Label, `?nolabel=privat` alle
+ohne dieses Label. `GET /api/meetings/{id}` liefert `labels` ebenfalls auf oberster Ebene
+und das letzte Klassifikations-Protokoll unter `meta.classification`.
+
+`GET /api/labels` liefert das aktive Klassifikations-Label-Set: `source` (Dateipfad oder
+`standard`), `threshold` und `labels` (je `name`, `description`, `examples`). Ein
+ungültiges Label-Set liefert `400` mit deutscher Fehlermeldung. Schema und Anleitung:
+docs/einrichtung.md („Eigene Klassifikation“).
 
 ## Diktieren: `/v1/audio/transcriptions` (OpenAI-kompatibel)
 
@@ -94,6 +109,42 @@ weiterhin den Serverstandard.
 Werten. Die Auswahl wird vor dem Aufnahmestart validiert und beim Stopp in die
 Meeting-Metadaten übernommen. Die Mac-Menüleisten-App bietet dafür eine gespeicherte
 Auswahl „Transkriptionssprache“ in ihren Einstellungen (Vorgabe: Deutsch).
+
+### Ziel einer Aufnahme (manuell oder per Sprache)
+
+`POST /api/meetings` und `POST /api/capture/start` nehmen das optionale Feld `target`
+an (z. B. `Kompass`). Es landet als `meta.target` mit `meta.target_source="manual"` am
+Meeting und steht in der Liste (`GET /api/meetings` liefert `target` pro Eintrag).
+Wird kein Ziel angegeben, erkennt die Pipeline das Ziel aus den ersten gesprochenen
+Wörtern (erste 20 Sekunden, z. B. „Kompass, …“) und setzt `target_source="voice"`.
+Eigene Ziele konfiguriert `<Datenordner>/targets.json` als JSON-Liste von Texten
+(Standard: `["Kompass"]`).
+
+### Klassifikation: Labels, Backfill und Filter
+
+Jedes Meeting kann Klassifikations-Labels tragen (`meta.labels`, z. B. `privat`, `notiz`,
+`diktat`, `aufgabe`, `meeting` – das aktive Set siehe `GET /api/labels`). Beim Anlegen
+akzeptiert `POST /api/meetings` das optionale Multipart-Feld `labels` (kommagetrennt),
+`PATCH /api/meetings/{id}` setzt `labels` als JSON-Liste (`[]` räumt auf, `null` lässt sie
+unverändert).
+
+- `POST /api/meetings/{id}/classify` klassifiziert ein einzelnes fertiges Meeting neu
+  (Backfill) und antwortet mit `{"id", "labels", "classification"}`. Noch laufende
+  Aufnahmen liefern `409`, unbekannte IDs `404`.
+- `POST /api/meetings/classify-all` klassifiziert alle fertigen Meetings auf einmal;
+  optional `{"only_unlabeled": true}`, um bereits gelabelte zu überspringen. Antwort:
+  `{"ok", "classified", "skipped", "meetings": [{"id", "labels"}, …]}`.
+- Backfill ist **additiv**: bestehende Labels, Titel und Notizen bleiben erhalten, neue
+  Labels werden ergänzt. Das Klassifikations-Protokoll (Engine, Zeitpunkt, Schwelle,
+  Scores) landet in `meta.classification`.
+- Neue Meetings werden nach Abschluss der Pipeline automatisch klassifiziert; Webhooks
+  (`meeting.completed`) liefern `labels` im Payload.
+
+Der Klassifizierer läuft lokal und ist austauschbar: bis das Modell aus Issue #61 steht,
+greift eine Keyword-Heuristik (`engine: "keyword-heuristik"`). Die Oberfläche bietet
+„Alle neu klassifizieren“ im Drop-down **⚙ Sortieren & Filtern** sowie „Neu klassifizieren“
+im Schnellmenü und in der Meeting-Ansicht; der Label-Filter in der Liste deckt „nur Label“,
+„alles außer Label“ und „ohne Label“ ab.
 
 ### Bestehende Aufnahme erneut transkribieren
 
@@ -233,28 +284,66 @@ Links `/#meeting={id}&t={Sekunden}` öffnen die zugehörige Player-Stelle.
 ### Lokales Textmodell
 
 `GET /api/llm` liefert `models`, `model`, `url`, `enabled`, `server_reachable`,
-`model_present`, `available`, `inference`, `message`, `model_env_override`,
+`model_present`, `available`, `inference`, `message`, `reason`, `model_env_override`,
 `max_tokens` und `reasoning_effort`. `available` bedeutet ausschließlich: aktiviert
 und ausgewähltes Modell in der Serverliste vorhanden. `inference` bleibt bei dieser
-reinen Listenprüfung „nicht geprüft“. Das tatsächliche Ergebnis steht im Meeting
-unter `summary.engine` und bei Heuristik unter `summary.warning`.
+reinen Listenprüfung „nicht geprüft“. `reason` nennt den konkreten Zustand:
+`disabled`, `external_blocked`, `server_unreachable`, `server_error`, `model_missing`
+oder `ok`; `message` nennt dabei URL bzw. Modellnamen. Das tatsächliche Ergebnis steht
+im Meeting unter `summary.engine`; bei Heuristik übernimmt `summary.warning` denselben
+konkreten Grund.
 
 `PUT /api/llm` speichert zum Beispiel `{"model":"testmodell"}` lokal. Optionale
 Felder: `max_tokens` (1–32768 oder null), `reasoning_effort` (null, `none`, `low`,
 `medium`, `high`). Für gesetzte optionale Parameter muss
 `compatible_parameters: true` ihre Unterstützung bestätigen. Unbekannte Modelle
 oder ungültige Parameter ergeben 400; fehlerhafte Body-Typen 422.
-Alle Endpunkte verwenden die bestehende API-Authentifizierung. Keine Downloads.
+Alle Endpunkte verwenden die bestehende API-Authentifizierung.
+
+### Sprachmodell aus der App laden (nur lokaler Ollama)
+
+- `GET /api/llm/setup`: Status plus `setup_step` (`install_server`, `pull_model`,
+  `select_model`, `ready` oder `disabled`), `pull_supported`, `suggested_model`,
+  `size_hint` („ca. 5 GB“) und bei `install_server` die deutschen `instructions`
+  (Installationsschritte inklusive Link).
+- `POST /api/llm/pull` mit `{"model":"qwen2.5:7b-instruct"}`: startet den Download
+  über die Ollama-API (`POST /api/pull`, NDJSON). Antwort 201 mit Status-Snapshot.
+  400 bei nicht lokalem Ollama-Server oder ungültigem Modellnamen, 422 bei falschem
+  Body-Typ, 409 wenn bereits ein Download läuft.
+- `GET /api/llm/pull`: `running`, `model`, `status`, `total`, `completed`, `done`,
+  `error` und `supported` – Fortschritt in Bytes aus dem NDJSON-Stream.
+- `POST /api/llm/pull/cancel`: bricht den laufenden Download ab; 409 wenn keiner läuft.
+
+Nur lokale Ollama-Server (Anbieter „ollama“, lokale URL) werden angefragt; externe
+Ziele und Umleitungen werden abgelehnt. Kein Cloud-Zwang: Ohne Modell bleibt die
+Heuristik aktiv.
 
 ### Sprachmodell-Anbieter
 
 `GET /api/llm` liefert Status, Modellliste, `provider`, `timeout`, `api_key_set`,
 `env_overrides`, `external` und `external_confirmed`, niemals den Schlüssel.
-`PUT /api/llm/provider` speichert `provider` (`ollama`, `openai`, `other`), `url`,
-`model`, `timeout` (0,01–3600 Sekunden), optional `api_key` und `external_confirmed`.
-Ein fehlender/null Schlüssel bleibt erhalten, `""` löscht ihn. Externe URLs erfordern
+`PUT /api/llm/provider` speichert `provider` (`ollama`, `mistral`, `openai`, `other`),
+`url`, `model`, `timeout` (0,01–3600 Sekunden), optional `api_key` und `external_confirmed`.
+Das Preset `mistral` füllt `https://api.mistral.ai/v1` als URL vor. Ein fehlender/null
+Schlüssel bleibt erhalten, `""` löscht ihn. Externe URLs erfordern
 `external_confirmed: true`. `POST /api/llm/test` prüft den gespeicherten Anbieter:
 Erreichbarkeit, Modell vorhanden, kurzer Probeaufruf als getrennte Felder.
+
+### Coding CLI als Sprachmodell-Quelle (z. B. Vibe)
+
+- `GET /api/llm/cli-sources`: gefundene CLI-Quellen ohne Schlüsselmaterial, z. B.
+  `{"sources":[{"source":"vibe","label":"Mistral Vibe CLI","provider":"mistral",
+  "url":"https://api.mistral.ai/v1","model":"mistral-large-4-0","models":[…],
+  "key_available":true,"key_source":"macOS-Schlüsselbund (ai.mistral.vibe)",
+  "config":"…/.vibe/config.toml"}]}`. Quelle: `~/.vibe/config.toml` (überschreibbar
+  mit `KOPROTOKOLL_VIBE_CONFIG`); Schlüssel aus `MISTRAL_API_KEY` oder macOS-Schlüsselbund.
+- `POST /api/llm/cli-import` mit `{"source":"vibe","external_confirmed":true}` und
+  optional `api_key` (manuell nachgetragen): übernimmt Endpunkt und Modell und speichert
+  den Schlüssel lokal in `llm-settings.json` (0600). Antwort ist `GET /api/llm`
+  (`api_key_set: true`, niemals der Schlüssel). 400 bei unbekannter Quelle, fehlendem
+  oder ungültigem Schlüssel, ungültigem Modellnamen oder externer URL ohne
+  `external_confirmed: true`. Ohne CLI-Konfiguration oder Schlüssel: manuelle Eingabe
+  über `PUT /api/llm/provider`.
 
 ### Transkript-Nachbesserung
 
@@ -281,7 +370,10 @@ Kurzbefehl nimmt Audio auf, sendet es an die Transkriptions-API und kopiert den
 zurückgegebenen Text in die Zwischenablage. Diesen Text danach z. B. in T3 Code
 einfügen. Beim Ausführen auf dem iPhone liegt er direkt in dessen Zwischenablage;
 ein Ergebnisfenster muss nicht bestätigt werden. Die Spracherkennung des iPhones
-wird dabei nicht verwendet.
+wird dabei nicht verwendet. Die Vorlage sendet zusätzlich `save_meeting=1`:
+Audio und Transkript landen dann dauerhaft als Meeting in Koprotokoll (Titel aus
+den ersten Worten des Transkripts, Antwort-Header `X-Koprotokoll-Meeting`); dafür
+muss der Server mindestens den Stand vom 25.11.2026 laufen.
 
 ```bash
 python scripts/create_iphone_shortcut.py \
@@ -338,3 +430,103 @@ AirDrop auf den Mac und lädt sie dort per API hoch
 oder importiert sie in der Koprotokoll-Oberfläche. Ein automatisches Senden an den
 Mac ist auf diesem Weg nicht möglich, weil Kurzbefehle nicht auf die
 Sprachmemos-Mediathek zugreifen dürfen.
+
+### Assistent-Hook: Triggerwort im Transkript → Antwort → Audio
+
+Optional und **ausgeschaltet per Default** (`KOPROTOKOLL_JARVIS=0`): Sobald ein fertiges
+Transkript ein Triggerwort enthält (default `jarvis`, auch `hey jarvis`), wird die Frage
+nach dem Triggerwort an das konfigurierte Sprachmodell geschickt und das Ergebnis unter
+`data/jarvis/<meeting_id>.json` abgelegt (plus `meta.jarvis` am Meeting). Mit
+`KOPROTOKOLL_JARVIS_VOICE_ID` wird die Antwort zusätzlich per TTS (`/audio/speech`,
+Modell `KOPROTOKOLL_JARVIS_TTS_MODEL`, default `voxtral-mini-tts-latest`) als
+`data/jarvis/<meeting_id>.mp3` gerendert.
+
+Umgebungsvariablen: `KOPROTOKOLL_JARVIS` (0/1), `KOPROTOKOLL_JARVIS_TRIGGER`,
+`KOPROTOKOLL_JARVIS_CONTEXT_CMD` (lokales Kommando für Zusatzkontext, z. B. ein
+Wissensgraph-CLI; Ausgabe landet im Prompt), `KOPROTOKOLL_JARVIS_VOICE_ID` (gespeicherte
+geklonte Stimme), `KOPROTOKOLL_JARVIS_REF_AUDIO` (lokaler Pfad zu einem Referenz-WAV;
+Voice-Cloning on the fly, Datei wird nie committet), `KOPROTOKOLL_JARVIS_TTS_MODEL`
+(default `voxtral-mini-tts-latest`), `KOPROTOKOLL_JARVIS_TIMEOUT`. TTS braucht eins von
+beiden: `voice` oder `ref_audio`.
+
+Realtime-Streaming (beide Schalter **default aus** — kein Cloud-Zwang per Default):
+`KOPROTOKOLL_JARVIS_STREAM=1` streamt die LLM-Antwort (`chat/completions` mit
+`stream=true`) satzweise und hängt pro Satz die TTS-Chunks an die wachsende Audio-Datei;
+`KOPROTOKOLL_JARVIS_REALTIME=1` füttert die Text-Deltas zusätzlich direkt in die
+Voxtral-Realtime-WS (`wss://…/audio/speech/realtime`, Events `speech.audio.delta`) —
+Audio beginnt, während der erste Satz noch generiert wird. Schlägt die WS fehl (z. B.
+Endpunkt nicht erreichbar oder Paket `websockets` nicht installiert,
+`pip install websockets`), greift automatisch der Fallback auf das satzweise
+HTTP-Streaming. Beide Modi feuern pro Chunk Events an SSE-Clients (siehe unten).
+
+Das Antwort-LLM ist der bereits konfigurierte Anbieter (`llm_base_url`/`llm_model`/
+`llm_api_key`) — lokal default Ollama, extern nur mit bestehender Bestätigung
+(`llm_external_confirmed`). Nichts setzt eine Cloud voraus.
+
+Mit `KOPROTOKOLL_JARVIS_ANSWER_CMD` lässt sich stattdessen ein lokaler Harness
+anschließen (Standard: leer). Das Kommando hat Vorrang vor dem Antwort-LLM. Es bekommt
+dieselbe UTF-8-Textnachricht auf stdin: `Frage: …`, mit Zusatzkontext davor
+`Kontext (lokaler Wissensstand):\n…\n\n`. stdout enthält ausschließlich den Antworttext;
+Diagnosen gehören auf stderr. CLI-spezifische Adapter können dieses Format übersetzen.
+Argumente werden mit `shlex.split` zerlegt, ohne Shell; Pipes und Umleitungen brauchen
+ein lokal hinterlegtes Wrapper-Skript. Das Kommando stammt nur aus der lokalen
+Konfiguration, niemals aus API-Anfragen oder Transkripttext.
+
+Der Aufruf wartet bis zum Exit, begrenzt durch `KOPROTOKOLL_JARVIS_TIMEOUT` (Sekunden).
+Bei Fehler, Timeout oder leerer Antwort greift der bisherige LLM-Pfad mit derselben
+Frage und demselben Kontext. Der automatische Hook bleibt im bestehenden Pipeline-Thread;
+Streaming und ein zusätzlicher Worker sind nicht Bestandteil dieser Erweiterung.
+TTS verwendet weiterhin den konfigurierten Audio-Endpunkt. Welche lokalen Quellen und
+Werkzeuge der Harness verwenden darf, legt dessen lokale Konfiguration fest.
+
+Beispiel für Vibe mit stdin-Unterstützung (lokal am 28.11.2026 geprüft):
+
+```bash
+export KOPROTOKOLL_JARVIS_ANSWER_CMD='vibe -p --output text --max-turns 1 --time-limit 60 --workdir /pfad/zum/kontext'
+```
+
+Vibe verwendet sein konfiguriertes Modell; der lokale CLI-Aufruf allein bedeutet keine
+lokale Modellrechnung. Im synthetischen Praxistest lieferte Vibe den nur im Zusatzkontext
+enthaltenen Namen „Kupferfink“. Antwortdatei und Meeting-Metadaten enthielten dieselbe
+Antwort; der direkte LLM-Fallback war für die Prüfung gesperrt. Geprüft wurde ein einzelner
+Antwortlauf ohne Werkzeugaufrufe, TTS oder Zugriff auf persönliche Wissensquellen.
+
+Endpunkte (alle mit API-Schlüssel): `GET /api/jarvis` (Liste), `GET /api/jarvis/latest`
+(neuester Job), `POST /api/jarvis/run/{meeting_id}` (manuell auslösen),
+`GET /api/jarvis/audio/latest` und `GET /api/jarvis/audio/{meeting_id}` (mp3). Beide mit
+`?wait=<sek>` (max 300) als Long-Poll: `latest` liefert erst einen Job, der während des
+Wartens neu entstanden ist, sonst 404 nach Timeout. Zusätzlich `?partial=1`: liefert die
+mp3-Datei sofort, sobald sie existiert — sie wächst während des TTS (Streaming, siehe unten).
+`GET /api/jarvis/stream/{meeting_id}` (SSE, `text/event-stream`) liefert die Antwort als
+Event-Stream — siehe nächster Absatz.
+
+**Streaming:** Die TTS-Antwort wird mit `stream=true` gegen `/v1/audio/speech` gerendert
+(SSE-Events `speech.audio.delta`, base64-Chunks werden progressiv in die Datei geschrieben,
+Fallback auf non-streaming bei Fehler). Der Job-JSON hat währenddessen `status: "streaming"`,
+danach `status: "ok"` mit `streamed: true`. Gemessen: erstes Audio ca. 0,5 s nach TTS-Start.
+
+**SSE-Stream der Antwort** (`GET /api/jarvis/stream/{meeting_id}?wait=<sek>`, max 300;
+aktiviert mit `KOPROTOKOLL_JARVIS_STREAM=1` + TTS-Stimme): Während des Laufs feuert die
+Pipeline pro Chunk ein `data:`-Event — `start`, `text` (fertiger Satz, Feld `text`),
+`audio` (base64-Audio-Chunk, Feld `b64`), `info` (z. B. Fallback von Realtime-WS auf
+HTTP-Streaming) und abschließend `done` (mit dem kompletten Job: `answer`, `audio`,
+`streamed`, `realtime`, `first_audio_s`) bzw. `error`. Alle 15 s ein Ping-Kommentar
+(`: ping`), nach `wait` Sekunden ohne `done` ein `timeout`-Event. Ist der Job beim
+Verbinden schon fertig, kommt sofort ein `done`-Event mit dem gespeicherten Ergebnis.
+Beispiel-Client: `curl -N -H "Authorization: Bearer $KEY"
+http://localhost:8000/api/jarvis/stream/93`.
+
+Rückweg aufs iPhone: `python scripts/create_iphone_play_shortcut.py --endpoint
+https://<mac>.ts.net:8444/api/jarvis/audio/latest --output Jarvis-Antwort-abspielen.shortcut`
+erzeugt einen Kurzbefehl, der die neueste Audio-Antwort lädt und per **Quick Look** abspielt
+(`playaudio` erscheint in aktuellen iOS-Versionen als „Unbekannte Aktion“). Schlüssel wird
+beim Import abgefragt, wie beim Diktat-Kurzbefehl. Für ein normales Gespräch ohne zweites
+Antippen: `python scripts/create_iphone_jarvis_shortcut.py --transcribe-endpoint
+https://<mac>.ts.net:8444/v1/audio/transcriptions --audio-endpoint
+https://<mac>.ts.net:8444/api/jarvis/audio/latest --wait-seconds 240` — Aufnahme, Upload, dann long-poll auf die Audio-Antwort
+(`?wait=240`), dann automatisch anhören. Ohne Antippen via Siri: Kurzbefehl öffnen →
+Teilen → „Zu Siri hinzufügen" → Phrase z. B. „Hey Siri, Jarvis“.
+
+Hinweis Audio-Format: TTS rendert default **wav** (`KOPROTOKOLL_JARVIS_TTS_FORMAT`), weil
+Mistral-mp3 ohne Xing/ID3-Header von iOS „Sound abspielen“ nicht zuverlässig abgespielt wird;
+wav hat immer einen sauberen Header (ffprobe liest die Dauer sauber).

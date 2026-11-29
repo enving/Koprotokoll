@@ -66,6 +66,12 @@ class Settings:
     # Sprechererkennung (sherpa-onnx: pyannote-Segmentierung + Sprecher-Embeddings).
     diarization: bool = field(default_factory=lambda: _env("KOPROTOKOLL_DIARIZATION", "1") != "0")
     diarization_threshold: float = field(default_factory=lambda: float(_env("KOPROTOKOLL_DIARIZATION_THRESHOLD", "0.8")))
+    # Ich-Klassifikation: eine Stimme mit diesem Redeanteil gilt als eigene Stimme („Ich“),
+    # nur im Modus „Automatisch“ (keine explizite Sprecherzahl vorgegeben).
+    dominant_speaker_share: float = field(default_factory=lambda: float(_env("KOPROTOKOLL_DOMINANT_SPEAKER_SHARE", "0.8")))
+
+    # Klassifikation: eigenes Label-Set als JSON (sonst <Datenordner>/labels.json, sonst Standard).
+    labels_file: str | None = field(default_factory=lambda: os.environ.get("KOPROTOKOLL_LABELS_FILE") or None)
 
     # Lokales LLM über eine OpenAI-kompatible API (Ollama, llama.cpp-Server, LM Studio …).
     llm_base_url: str = field(default_factory=lambda: _env("KOPROTOKOLL_LLM_URL", "http://localhost:11434/v1"))
@@ -73,6 +79,24 @@ class Settings:
     llm_api_key: str = field(default_factory=lambda: _env("KOPROTOKOLL_LLM_API_KEY", "local"))
     llm_enabled: bool = field(default_factory=lambda: _env("KOPROTOKOLL_LLM", "1") != "0")
     llm_timeout: float = field(default_factory=lambda: float(_env("KOPROTOKOLL_LLM_TIMEOUT", "300")))
+    # Optionaler Assistent-Hook (jarvis): aus per Default, damit nichts eine Cloud voraussetzt.
+    jarvis_enabled: bool = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS", "0") != "0")
+    jarvis_trigger: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TRIGGER", "jarvis"))
+    jarvis_answer_cmd: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_ANSWER_CMD", ""))
+    jarvis_context_cmd: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_CONTEXT_CMD", ""))
+    jarvis_voice_id: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_VOICE_ID", ""))
+    jarvis_ref_audio: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_REF_AUDIO", ""))
+    jarvis_tts_model: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TTS_MODEL", "voxtral-mini-tts-latest"))
+    # wav statt mp3: Mistral liefert mp3 ohne Xing/ID3-Header — iOS „Sound abspielen“ spielt
+    # solche Dateien nicht zuverlässig ab; wav hat immer einen sauberen Header.
+    jarvis_tts_format: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TTS_FORMAT", "wav"))
+    # Satzweises Streaming (LLM stream=true → pro Satz TTS an die wachsende Datei + SSE-Events).
+    # Default AUS: kein Cloud-Zwang per Default, Opt-in über KOPROTOKOLL_JARVIS_STREAM=1.
+    jarvis_stream: bool = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_STREAM", "0") != "0")
+    # Realtime: LLM-Stream direkt in die Voxtral-Realtime-WS (erstes Audio während 1. Satz,
+    # braucht optionales Paket websockets). Default AUS, Fallback ist das HTTP-Streaming.
+    jarvis_realtime: bool = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_REALTIME", "0") != "0")
+    jarvis_timeout: float = field(default_factory=lambda: float(_env("KOPROTOKOLL_JARVIS_TIMEOUT", "120")))
 
     # Google-Integration (Kalender + Gmail) – OAuth-Client aus der Google Cloud Console.
     google_client_id: str = field(default_factory=lambda: _env("KOPROTOKOLL_GOOGLE_CLIENT_ID", ""))

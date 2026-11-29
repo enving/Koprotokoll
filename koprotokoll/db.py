@@ -187,10 +187,43 @@ class Database:
             row = self._conn.execute("SELECT * FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
         return _meeting(row) if row else None
 
-    def list_meetings(self) -> list[dict]:
+    def add_labels(self, meeting_id: int, labels: list[str]) -> list[str]:
+        """Klassifikations-Labels additiv übernehmen (nie entfernen); sortierte Gesamtliste."""
+        with self._lock:
+            meeting = self.get_meeting(meeting_id)
+            if meeting is None:
+                return []
+            merged = sorted({*(meeting["meta"].get("labels") or []),
+                             *(str(l).strip() for l in labels if str(l).strip())})
+            self.update_meeting(meeting_id, meta={**meeting["meta"], "labels": merged})
+            return merged
+
+    def list_meetings(self, label: str | None = None, nolabel: str | None = None) -> list[dict]:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM meetings ORDER BY created_at DESC").fetchall()
-        return [_meeting(r) for r in rows]
+        out = [_meeting(r) for r in rows]
+        if label:
+            out = [m for m in out if label in (m["meta"].get("labels") or [])]
+        if nolabel:
+            out = [m for m in out if nolabel not in (m["meta"].get("labels") or [])]
+        return out
+
+    def meeting_previews(self, max_words: int = 10) -> dict[int, str]:
+        """Erste gesprochene Wörter je Meeting als Vorschau für die Meeting-Liste."""
+        sql = (
+            "SELECT meeting_id, text FROM ("
+            "  SELECT meeting_id, text, ROW_NUMBER() OVER (PARTITION BY meeting_id ORDER BY idx) AS rn"
+            "  FROM segments"
+            ") WHERE rn <= 3"
+        )
+        with self._lock:
+            rows = self._conn.execute(sql).fetchall()
+        words: dict[int, list[str]] = {}
+        for row in rows:
+            bucket = words.setdefault(row["meeting_id"], [])
+            if len(bucket) < max_words:
+                bucket.extend(row["text"].split())
+        return {mid: " ".join(w[:max_words]) for mid, w in words.items()}
 
     def set_single_speaker(self, meeting_id: int, *, restore: bool = False) -> None:
         """Nur Sprecherlabels ändern; Texte, Wortzeiten und Suchindex bleiben erhalten."""
@@ -216,6 +249,9 @@ class Database:
                         meta[key] = saved["meta"][key]
                     else:
                         meta.pop(key, None)
+                if isinstance(meta.get("diarization"), dict):
+                    # Nach dem Wiederherstellen ist die Ich-Zusammenfassung nicht mehr aktiv.
+                    meta["diarization"] = {k: v for k, v in meta["diarization"].items() if k != "own_voice"}
                 meta.pop("speaker_correction")
             else:
                 if saved:
@@ -236,6 +272,42 @@ class Database:
             meta["summary_speakers_changed"] = True
             self._conn.execute("UPDATE meetings SET speakers = ?, num_speakers = ?, meta = ? WHERE id = ?",
                                (json.dumps(names, ensure_ascii=False), count, json.dumps(meta, ensure_ascii=False), meeting_id))
+
+    def collapse_to_single_speaker(self, meeting_id: int, name: str = "Ich",
+                                   diarization: dict | None = None) -> bool:
+        """Dominante Stimme im Pipeline-Lauf auf ein Label legen (rückgängig via set_single_speaker).
+
+        Wie set_single_speaker ohne Statusprüfung, aber ohne meta['diarization'] zu überschreiben –
+        das speichert die Pipeline selbst. Die Sicherung enthält die übergebene Diarisierung,
+        damit eine Wiederherstellung die ursprüngliche Aufteilung anzeigt.
+        """
+        keys = ("diarization", "manual_speakers", "automatic_speakers")
+        with self._lock, self._conn:
+            meeting = self.get_meeting(meeting_id)
+            if meeting is None or meeting["num_speakers"] == 1:
+                return False
+            meta = meeting["meta"]
+            if meta.get("speaker_correction"):
+                return False  # vorhandene Sicherung nicht überschreiben
+            rows = self._conn.execute("SELECT id, speaker FROM segments WHERE meeting_id = ? ORDER BY idx",
+                                      (meeting_id,)).fetchall()
+            if not rows:
+                return False
+            saved_meta = {key: meta[key] for key in keys if key in meta}
+            if diarization is not None:
+                saved_meta["diarization"] = diarization
+            meta["speaker_correction"] = {
+                "segments": {str(row["id"]): row["speaker"] for row in rows},
+                "speakers": meeting["speakers"], "num_speakers": meeting["num_speakers"],
+                "meta": saved_meta,
+            }
+            names = {"S1": name}
+            self._conn.execute("UPDATE segments SET speaker = ? WHERE meeting_id = ?", ("S1", meeting_id))
+            meta["manual_speakers"], meta["automatic_speakers"] = names, {}
+            meta["summary_speakers_changed"] = True
+            self._conn.execute("UPDATE meetings SET speakers = ?, num_speakers = ?, meta = ? WHERE id = ?",
+                               (json.dumps(names, ensure_ascii=False), 1, json.dumps(meta, ensure_ascii=False), meeting_id))
+            return True
 
     def delete_meeting(self, meeting_id: int) -> None:
         with self._lock, self._conn:
@@ -273,7 +345,7 @@ class Database:
         return result
 
     def search(self, query: str, meeting_id: int | None = None, limit: int = 50,
-               any_word: bool = False) -> list[dict]:
+               any_word: bool = False, label: str | None = None) -> list[dict]:
         fts_query = _fts_query(query, any_word)
         if not fts_query:
             return []
@@ -298,6 +370,9 @@ class Database:
             names = json.loads(d.pop("speakers") or "{}")
             d["speaker_name"] = names.get(d["speaker"], d["speaker"])
             out.append(d)
+        if label is not None:
+            allowed = {m["id"] for m in self.list_meetings(label=label)}
+            out = [d for d in out if d["meeting_id"] in allowed]
         return out
 
     # -- Markierungen (Soundbites, Action Items, Kommentare) ------------------

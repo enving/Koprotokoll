@@ -18,13 +18,14 @@ from pathlib import Path
 import numpy as np
 
 from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, UploadFile, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
 from pydantic import BaseModel
 
 from . import auth
+from . import cli_llm
 from .activity import SILENCE_SECONDS, SilenceTimer, SpeechDetector
 from .bot.platforms import SUPPORTED, detect_platform, find_meeting_url, link_hint
 from .caldav_source import CalDavCalendarSource, CalDavError, normalize_server_url
@@ -32,6 +33,8 @@ from .calendar_source import CalendarEvent
 from .capture import HardwareRecorder
 from .config import CALDAV_PRESETS, Settings
 from .db import Database
+from .labels import LabelSet, LabelSetError, resolve_label_set
+from .classify import Classifier, KeywordClassifier, classify_meeting
 from .drafts import draft_targets, open_draft, recap_eml
 from .events import EVENTS, EventBus
 from .export import export
@@ -46,7 +49,7 @@ from .recap import RecapMailer
 from .scheduler import CalendarScheduler
 from .speech import (Diarizer, ModelUnavailable, SherpaDiarizer, Transcriber, build_utterances, create_transcriber,
                      language_mode, transcription_info)
-from .summarize import LLM, ask
+from .summarize import LLM, ask, validate_model_name
 from .transcriptions import FORMATS, render, transcribe_upload, title_from_transcript
 from .tasks import TaskError, TaskExporter, meeting_tasks, tasks_ics
 
@@ -79,10 +82,17 @@ class TranscriptVersionIn(BaseModel):
 class MeetingPatch(BaseModel):
     title: str | None = None
     speakers: dict[str, str] | None = None
+    labels: list[str] | None = None  # None = unverändert, [] = Labels entfernen
 
 
 class BulkDeleteIn(BaseModel):
     ids: list[int]
+
+
+class ClassifyAllIn(BaseModel):
+    """Backfill-Optionen: nur Meetings ohne bisherige Labels neu klassifizieren."""
+
+    only_unlabeled: bool = False
 
 
 class BookmarkIn(BaseModel):
@@ -101,6 +111,7 @@ class CaptureStart(BaseModel):
     channels: int = 2
     sample_rate: int = 48_000
     language: str | None = None
+    target: str = ""
 
 
 class RetranscribeIn(BaseModel):
@@ -205,9 +216,34 @@ class LocalModelIn(BaseModel):
     compatible_parameters: bool = False
 
 
+class PullIn(BaseModel):
+    model: str
+
+
+class CliImportIn(BaseModel):
+    source: str
+    external_confirmed: bool = False
+    api_key: str | None = None
+
+
+# Deutsche Anleitung für den Fall, dass kein lokaler LLM-Server läuft (Standard: Ollama).
+OLLAMA_SETUP_STEPS = [
+    {"title": "Ollama installieren",
+     "text": "Gratis-Download für Mac, Windows und Linux unter",
+     "link": "https://ollama.com/download", "link_label": "ollama.com/download"},
+    {"title": "Ollama starten",
+     "text": "Die Ollama-App öffnen oder „ollama serve“ im Terminal ausführen – "
+             "der Server läuft dann lokal unter http://localhost:11434."},
+    {"title": "Danach hier „Erneut prüfen“",
+     "text": "Sobald der Server erreichbar ist, kann die App das Modell direkt laden "
+             "(ca. 5 GB Download, bleibt auf diesem Rechner)."},
+]
+
+
 def create_app(settings: Settings | None = None, transcriber: Transcriber | None = None,
                diarizer: Diarizer | None = None, llm: LLM | None = None,
-               google: GoogleClient | None = None, background: bool = True) -> FastAPI:
+               google: GoogleClient | None = None, background: bool = True,
+               classifier: Classifier | None = None) -> FastAPI:
     s = settings or Settings()
     s.ensure_dirs()
     db = Database(s.db_path)
@@ -235,10 +271,13 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         diarizer = SherpaDiarizer(s.models_dir, s.diarization_threshold)
     if llm is None:
         llm = LLM(s)
+    if classifier is None:
+        classifier = KeywordClassifier()
     events = EventBus(db)
     pipeline = Pipeline(db, s.media_dir, transcriber, diarizer, llm, events,
                         select_transcriber=None if custom_transcriber else select_transcriber,
-                        default_language=default_mode)
+                        default_language=default_mode, dominant_share=s.dominant_speaker_share,
+                        classifier=classifier, labels_file=s.labels_file)
     capture = HardwareRecorder(s.data_dir / "captures")
     capture_lock = threading.RLock()
     speech_detector = SpeechDetector(Path(s.asr_vad_path).expanduser() if s.asr_vad_path
@@ -480,7 +519,7 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username
                 or parsed.password or parsed.query or parsed.fragment):
             raise HTTPException(400, "Bitte eine HTTP(S)-Basis-URL ohne Zugangsdaten eingeben.")
-        if body.provider not in ("ollama", "openai", "other") or not body.model.strip():
+        if body.provider not in ("ollama", "openai", "mistral", "other") or not body.model.strip():
             raise HTTPException(400, "Anbieter und Modellname prüfen.")
         if not math.isfinite(body.timeout) or not 0.01 <= body.timeout <= 3600:
             raise HTTPException(400, "Timeout muss zwischen 0,01 und 3600 Sekunden liegen.")
@@ -531,6 +570,127 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         s.save_llm(body.model, body.max_tokens, body.reasoning_effort)
         return local_model()
 
+    # ---------------------------------------------- Sprachmodell einrichten
+    pull_lock = threading.Lock()
+    pull_state: dict = {"running": False, "model": None, "status": "", "total": 0, "completed": 0,
+                        "done": False, "error": None, "cancel": None}
+
+    def pull_snapshot() -> dict:
+        with pull_lock:
+            return {k: v for k, v in pull_state.items() if k != "cancel"}
+
+    def _pull_progress(model: str, status_text: str, total: int, completed: int) -> None:
+        with pull_lock:
+            pull_state.update(running=True, model=model, status=status_text, total=total,
+                              completed=completed, done=False, error=None)
+
+    def _run_pull(model: str) -> None:
+        cancel = threading.Event()
+        with pull_lock:
+            pull_state.update(running=True, model=model, status="gestartet", total=0, completed=0,
+                              done=False, error=None, cancel=cancel)
+        try:
+            llm.pull_model(model, progress=lambda st, t, c: _pull_progress(model, st, t, c), cancel=cancel)
+            with pull_lock:
+                pull_state.update(running=False, status="success", done=True)
+        except Exception as e:  # noqa: BLE001 – ein abgebrochener/fehlerhafter Download darf den Server nicht stoppen
+            with pull_lock:
+                pull_state.update(running=False, done=True,
+                                  status="abgebrochen" if cancel.is_set() else "fehler",
+                                  error=None if cancel.is_set() else str(e)[:300])
+        finally:
+            with pull_lock:
+                pull_state["cancel"] = None
+
+    @api.get("/api/llm/setup")
+    def llm_setup():
+        """Was fehlt, damit ein lokales Sprachmodell läuft – und welcher Schritt als Nächstes ansteht."""
+        if isinstance(llm, LLM):
+            state = llm.status()
+        else:
+            state = dict(models=[], model=s.llm_model, url=s.llm_base_url, available=False, enabled=True,
+                         reason="unavailable", server_reachable=False, model_present=False,
+                         message="Modellstatus nicht verfügbar.")
+        supported = isinstance(llm, LLM) and llm.pull_supported()
+        reason = state.get("reason")
+        from .config import external_llm
+        if reason in ("disabled", "external_blocked", "unavailable"):
+            step = "disabled"
+        elif not state.get("server_reachable"):
+            # Ohne lokalen Server: Ollama-Anleitung; externer Endpunkt: Verbindung prüfen.
+            step = "install_server" if not external_llm(s.llm_base_url) else "check_endpoint"
+        elif not state.get("model_present"):
+            step = "pull_model" if supported else "select_model"
+        else:
+            step = "ready"
+        return {**state, "provider": s.llm_provider, "pull_supported": supported, "setup_step": step,
+                "suggested_model": s.llm_model, "size_hint": "ca. 5 GB",
+                "instructions": OLLAMA_SETUP_STEPS if step == "install_server" else []}
+
+    @api.post("/api/llm/pull", status_code=201)
+    def start_pull(body: PullIn):
+        """Lädt das Modell über die lokale Ollama-API; Fortschritt siehe GET /api/llm/pull."""
+        if not isinstance(llm, LLM) or not llm.pull_supported():
+            raise HTTPException(400, "Modell-Download wird nur für einen lokalen Ollama-Server unterstützt "
+                                     "(Anbieter „ollama“, lokale URL).")
+        try:
+            model = validate_model_name(body.model)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        with pull_lock:
+            if pull_state["running"]:
+                raise HTTPException(409, "Es läuft bereits ein Modell-Download.")
+            pull_state.update(running=True, model=model, status="gestartet", total=0, completed=0,
+                              done=False, error=None)
+        threading.Thread(target=_run_pull, args=(model,), name="llm-pull", daemon=True).start()
+        return pull_snapshot()
+
+    @api.get("/api/llm/pull")
+    def pull_progress():
+        return {**pull_snapshot(), "supported": isinstance(llm, LLM) and llm.pull_supported()}
+
+    @api.post("/api/llm/pull/cancel")
+    def cancel_pull():
+        with pull_lock:
+            running = pull_state["running"]
+            cancel = pull_state.get("cancel")
+        if not running or cancel is None:
+            raise HTTPException(409, "Es läuft gerade kein Download.")
+        cancel.set()
+        if isinstance(llm, LLM):
+            llm.cancel_pull()
+        return {"cancelled": True}
+
+    @api.get("/api/llm/cli-sources")
+    def llm_cli_sources():
+        """Gefundene Coding-CLI-Quellen (z. B. Vibe) – ohne Schlüsselmaterial."""
+        return {"sources": cli_llm.cli_sources()}
+
+    @api.post("/api/llm/cli-import")
+    def llm_cli_import(body: CliImportIn):
+        """Übernimmt Endpunkt und Modell aus der Coding CLI; Schlüssel bleibt lokal (0600)."""
+        from .config import external_llm
+        try:
+            imported = cli_llm.import_cli_source(body.source)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        model = imported["model"].strip()
+        if not model or len(model) > 200:
+            raise HTTPException(400, "Modellname aus der CLI-Konfiguration ist ungültig.")
+        key = (body.api_key or "").strip() or imported["api_key"] or ""
+        if not key:
+            raise HTTPException(400, "In der CLI wurde kein API-Schlüssel gefunden (Umgebung "
+                                     "MISTRAL_API_KEY oder macOS-Schlüsselbund). Bitte einmal direkt eintragen.")
+        if not cli_llm.valid_api_key(key):
+            raise HTTPException(400, "API-Schlüssel enthält ungültige Zeichen.")
+        effective = os.environ.get("KOPROTOKOLL_LLM_URL", imported["url"])
+        if external_llm(effective) and not body.external_confirmed:
+            raise HTTPException(400, "Transkripttext wird an diesen Dienst gesendet. Bitte ausdrücklich bestätigen.")
+        s.save_provider(dict(provider=imported["provider"], url=imported["url"], model=model,
+                             timeout=s.llm_timeout, api_key=key,
+                             confirmed_url=effective if body.external_confirmed else None))
+        return local_model()
+
     @api.get("/api/status")
     def status():
         return {
@@ -540,10 +700,134 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             "llm": llm.status() if isinstance(llm, LLM) else {"available": llm.available(), "model": s.llm_model, "url": s.llm_base_url},
         }
 
+    @api.get("/api/jarvis", tags=["jarvis"])
+    def jarvis_jobs():
+        """Alle gespeicherten Assistent-Jobs (neueste zuletzt)."""
+        from . import jarvis
+        return {"enabled": s.jarvis_enabled, "jobs": jarvis.list_jobs(s.data_dir / "jarvis")}
+
+    @api.get("/api/jarvis/latest", tags=["jarvis"])
+    def jarvis_latest():
+        from . import jarvis
+        job = jarvis.latest_job(s.data_dir / "jarvis")
+        if job is None:
+            raise HTTPException(404, "Kein Assistent-Job vorhanden")
+        return job
+
+    @api.post("/api/jarvis/run/{meeting_id}", tags=["jarvis"])
+    def jarvis_run(meeting_id: int):
+        """Assistent für ein fertiges Meeting manuell auslösen."""
+        from . import jarvis
+        if not s.jarvis_enabled:
+            raise HTTPException(400, "Assistent-Hook ist deaktiviert (KOPROTOKOLL_JARVIS=0)")
+        if not isinstance(llm, LLM):
+            raise HTTPException(400, "Kein LLM konfiguriert")
+        result = jarvis.maybe_run(db, meeting_id, llm, s, s.data_dir / "jarvis")
+        if result is None:
+            raise HTTPException(400, "Hook nicht aktiv")
+        return result
+
+    @api.get("/api/jarvis/audio/latest", tags=["jarvis"])
+    def jarvis_audio_latest(wait: int = 0, partial: int = 0):
+        """Neueste Audio-Antwort. wait>0: long-poll bis neuer Job (ts >= Request-Start). partial=1:
+        liefert die Datei sofort, sobald sie (auch unfertig, status streaming) existiert."""
+        import time as _time
+        from . import jarvis
+        t0 = _time.time()
+        deadline = t0 + min(max(wait, 0), 300)
+        while True:
+            job = jarvis.latest_job(s.data_dir / "jarvis")
+            if job and job.get("audio") and (partial or job.get("ts", 0) >= t0 - 2):
+                mt = "audio/wav" if job["audio"].endswith(".wav") else "audio/mpeg"
+                return FileResponse(s.data_dir / "jarvis" / job["audio"], media_type=mt)
+            if _time.time() >= deadline:
+                raise HTTPException(404, "Noch keine neue Audio-Antwort")
+            _time.sleep(2)
+
+    @api.get("/api/jarvis/audio/{meeting_id}", tags=["jarvis"])
+    def jarvis_audio(meeting_id: int, wait: int = 0, partial: int = 0):
+        """Audio-Antwort zu einem Meeting; wait>0: long-poll bis fertig; partial=1: sofort
+        liefern, sobald die Datei existiert (auch unfertig)."""
+        import time as _time
+        from . import jarvis
+        deadline = _time.time() + min(max(wait, 0), 300)
+        while True:
+            job = next((j for j in jarvis.list_jobs(s.data_dir / "jarvis") if j.get("meeting_id") == meeting_id), None)
+            if job and job.get("audio") and (partial or job.get("status") == "ok"):
+                mt = "audio/wav" if job["audio"].endswith(".wav") else "audio/mpeg"
+                return FileResponse(s.data_dir / "jarvis" / job["audio"], media_type=mt)
+            if _time.time() >= deadline:
+                raise HTTPException(404, "Keine Audio-Antwort für dieses Meeting")
+            _time.sleep(2)
+
+    @api.get("/api/jarvis/stream/{meeting_id}", tags=["jarvis"])
+    async def jarvis_stream(meeting_id: int, wait: int = 300):
+        """SSE-Stream der Assistent-Antwort zu einem Meeting (Realtime-Modus): Events
+        start → text/audio (pro Chunk) → done (bzw. error/timeout). Ist der Job schon fertig,
+        kommt sofort ein done-Event mit dem gespeicherten Ergebnis. wait: maximale Wartezeit
+        in Sekunden (max 300), danach timeout-Event; alle 15 s ein Ping-Kommentar."""
+        import asyncio
+        import json as _json
+        from . import jarvis
+        if not s.jarvis_enabled:
+            raise HTTPException(400, "Assistent-Hook ist deaktiviert (KOPROTOKOLL_JARVIS=0)")
+        out_dir = s.data_dir / "jarvis"
+
+        async def events():
+            loop = asyncio.get_running_loop()
+            q = asyncio.Queue()
+            jarvis.subscribe(meeting_id, loop, q)
+            try:
+                job = jarvis.find_job(out_dir, meeting_id)
+                if job is not None and job.get("status") != "streaming":
+                    # Lauf bereits beendet (oder nie gestartet): gespeichertes Ergebnis sofort.
+                    yield f"data: {_json.dumps({'type': 'done', **job}, ensure_ascii=False)}\n\n"
+                    return
+                deadline = loop.time() + min(max(wait, 1), 300)
+                while True:
+                    try:
+                        ev = await asyncio.wait_for(q.get(), timeout=15)
+                    except asyncio.TimeoutError:
+                        if loop.time() >= deadline:
+                            yield f"data: {_json.dumps({'type': 'timeout'}, ensure_ascii=False)}\n\n"
+                            return
+                        yield ": ping\n\n"
+                        continue
+                    yield f"data: {_json.dumps(ev, ensure_ascii=False)}\n\n"
+                    if ev.get("type") in ("done", "error", "timeout"):
+                        return
+            finally:
+                jarvis.unsubscribe(meeting_id, loop, q)
+
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @api.get("/api/labels", tags=["classification"])
+    def get_labels():
+        """Aktives Klassifikations-Label-Set (JSON-Quelle, Schwelle, Labels)."""
+        try:
+            ls = resolve_label_set(s.data_dir, s.labels_file)
+        except LabelSetError as e:
+            raise HTTPException(400, str(e))
+        return {
+            "source": ls.source,
+            "threshold": ls.threshold,
+            "labels": [{"name": l.name, "description": l.description, "examples": l.examples}
+                       for l in ls.labels],
+        }
+
     @api.get("/api/meetings")
-    def list_meetings():
-        return [{k: m[k] for k in ("id", "title", "created_at", "duration", "status", "progress", "error")}
-                for m in db.list_meetings()]
+    def list_meetings(label: str | None = None, nolabel: str | None = None):
+        """Meeting-Liste; `label` filtert auf Meetings mit diesem Label, `nolabel` ohne dieses."""
+        previews = db.meeting_previews()
+        out = []
+        for m in db.list_meetings(label=label or None, nolabel=nolabel or None):
+            row = {k: m[k] for k in ("id", "title", "created_at", "duration", "status", "progress", "error")}
+            row["preview"] = previews.get(m["id"], "")
+            row["target"] = (m.get("meta") or {}).get("target")
+            row["labels"] = (m.get("meta") or {}).get("labels", [])
+            out.append(row)
+        return out
 
     @api.get("/api/capture/devices", tags=["recording"])
     def capture_devices():
@@ -592,6 +876,7 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             state["title"] = body.title.strip()
             state["num_speakers"] = body.num_speakers
             state["asr_language"] = mode
+            state["target"] = body.target.strip()
             app.state.capture_request = state
             app.state.last_capture = {}
             app.state.capture_warning = None
@@ -620,10 +905,12 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         request = getattr(app.state, "capture_request", {})
         title = request.get("title") or f"Hardwareaufnahme {time.strftime('%Y-%m-%d %H:%M')}"
         speakers = request.get("num_speakers")
+        target = (request.get("target") or "").strip() or None
         meeting_id = db.create_meeting(title, path.stem, speakers,
                                        meta={"source": "hardware", "device": device,
                                              **({"stop_reason": reason} if reason else {}),
-                                             "asr_language": request.get("asr_language", default_mode)})
+                                             "asr_language": request.get("asr_language", default_mode),
+                                             **({"target": target, "target_source": "manual"} if target else {})})
         original = s.media_dir / f"{meeting_id}.original.wav"
         shutil.move(str(path), original)
         db.update_meeting(meeting_id, audio_path=str(original), duration=round(duration, 2))
@@ -634,7 +921,9 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
 
     @api.post("/api/meetings", status_code=201)
     def upload(file: UploadFile = File(...), title: str = Form(""), num_speakers: int | None = Form(None),
-               language: str | None = Form(None), stop_reason: str | None = Form(None)):
+               language: str | None = Form(None), stop_reason: str | None = Form(None),
+               target: str | None = Form(None), labels: str | None = Form(None),
+               jarvis: str | None = Form(None)):
         name = Path(file.filename or "aufnahme.webm").name
         ext = Path(name).suffix.lower()
         if ext not in ALLOWED_EXT:
@@ -646,9 +935,14 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             select_transcriber(mode)
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
+        target = (target or "").strip() or None
+        label_list = sorted({l.strip() for l in (labels or "").split(",") if l.strip()})
         meeting_id = db.create_meeting(title.strip() or Path(name).stem, Path(name).stem,
                                        num_speakers if num_speakers and num_speakers > 0 else None,
-                                       meta={"asr_language": mode, **({"stop_reason": stop_reason} if stop_reason else {})})
+                                       meta={"asr_language": mode, **({"stop_reason": stop_reason} if stop_reason else {}),
+                                             **({"target": target, "target_source": "manual"} if target else {}),
+                                             **({"labels": label_list} if label_list else {}),
+                                             **({"jarvis_force": True} if (jarvis or "").strip() not in ("", "0", "false") else {})})
         dst = s.media_dir / f"{meeting_id}{ext}"
         with dst.open("wb") as out:
             shutil.copyfileobj(file.file, out)
@@ -663,6 +957,7 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         m["audio"] = ({"suffix": audio.suffix.lower() or ".wav", "bytes": audio.stat().st_size}
                       if audio else None)
         m.pop("audio_path", None)
+        m["labels"] = (m.get("meta") or {}).get("labels", [])
         m["segments"] = db.get_segments(meeting_id)
         m["bookmarks"] = db.list_bookmarks(meeting_id)
         m["talk_time"] = talk_time(m["segments"])
@@ -705,6 +1000,9 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         if patch.speakers is not None:
             db.merge_speaker_names(meeting_id, {k: v.strip() for k, v in patch.speakers.items() if v.strip()},
                                    manual=True)
+        if patch.labels is not None:
+            fields["meta"] = {**m["meta"],
+                              "labels": sorted({l.strip() for l in patch.labels if l.strip()})}
         db.update_meeting(meeting_id, **fields)
         return {"ok": True}
 
@@ -725,6 +1023,37 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             _delete_meeting_files(m)
             deleted.append(mid)
         return {"ok": True, "deleted": deleted}
+
+    def _label_set_or_400() -> LabelSet:
+        try:
+            return resolve_label_set(s.data_dir, s.labels_file)
+        except LabelSetError as e:
+            raise HTTPException(400, str(e)) from e
+
+    @api.post("/api/meetings/classify-all")
+    def classify_all_meetings(body: ClassifyAllIn | None = None):
+        """Backfill: alle fertigen Meetings (erneut) klassifizieren – Labels additiv, ohne Datenverlust."""
+        only_unlabeled = bool(body and body.only_unlabeled)
+        label_set = _label_set_or_400()
+        classified, skipped = [], 0
+        for m in db.list_meetings():
+            if m["status"] not in ("done", "error"):
+                skipped += 1
+                continue
+            if only_unlabeled and (m["meta"].get("labels") or []):
+                skipped += 1
+                continue
+            r = classify_meeting(db, m["id"], classifier, label_set)
+            classified.append({"id": r["id"], "labels": r["labels"]})
+        return {"ok": True, "classified": len(classified), "skipped": skipped, "meetings": classified}
+
+    @api.post("/api/meetings/{meeting_id}/classify")
+    def classify_one_meeting(meeting_id: int):
+        """Ein einzelnes Meeting nachträglich klassifizieren (Backfill)."""
+        m = meeting_or_404(meeting_id)
+        if m["status"] not in ("done", "error"):
+            raise HTTPException(409, "Die Aufnahme wird noch verarbeitet. Bitte warten.")
+        return classify_meeting(db, meeting_id, classifier, _label_set_or_400())
 
     @api.post("/api/meetings/{meeting_id}/single-speaker")
     def single_speaker(meeting_id: int):
@@ -791,15 +1120,16 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
                         headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
     @api.get("/api/search")
-    def search(q: str, meeting_id: int | None = None):
-        return db.search(q, meeting_id)
+    def search(q: str, meeting_id: int | None = None, label: str | None = None):
+        """Volltextsuche; `label` schränkt auf Meetings mit diesem Klassifikations-Label ein."""
+        return db.search(q, meeting_id, label=label)
 
     # -- OpenAI-kompatible Transkription (z. B. für Kodiktat) ------------------------------
     @api.post("/v1/audio/transcriptions", tags=["openai"])
     def openai_transcribe(file: UploadFile = File(...), model: str = Form(""), language: str | None = Form(None),
                           prompt: str = Form(""), response_format: str = Form("json"),
                           temperature: float | None = Form(None), save_meeting: bool = Form(False),
-                          num_speakers: int | None = Form(None)):
+                          num_speakers: int | None = Form(None), jarvis: str | None = Form(None)):
         # model, prompt und temperature bleiben Kompatibilitätsfelder; language wählt den Modus.
         if response_format not in FORMATS:
             raise HTTPException(400, f"Unbekanntes response_format: {response_format} "
@@ -834,7 +1164,8 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             text = " ".join(w.text for w in words).strip()
             meeting_id = db.create_meeting(title_from_transcript(text), Path(file.filename or "aufnahme").stem,
                                            num_speakers,
-                                           meta={"asr_language": mode, "source": "api-transcription", "asr": info})
+                                           meta={"asr_language": mode, "source": "api-transcription", "asr": info,
+                                                 **({"jarvis_force": True} if (jarvis or "").strip() not in ("", "0", "false") else {})})
             dst = s.media_dir / f"{meeting_id}{ext}"
             dst.write_bytes(raw)
             segments = build_utterances(words, [])
@@ -845,6 +1176,9 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
                                    diarization=diarization)
             db.update_meeting(meeting_id, audio_path=str(dst), duration=duration,
                               status="done", progress=1.0, error=None)
+            if isinstance(llm, LLM):
+                from . import jarvis
+                jarvis.maybe_run(db, meeting_id, llm, s, s.data_dir / "jarvis")
             events.emit("meeting.completed", meeting_payload(db.get_meeting(meeting_id)))
         body, mime = render(words, duration, response_format, None)
         headers = {"X-Koprotokoll-ASR-Model": info["model"], "X-Koprotokoll-ASR-Mode": mode,

@@ -7,7 +7,9 @@ const STATUS = {
 };
 const COLORS = ["--s1", "--s2", "--s3", "--s4", "--s5", "--s6"];
 
-const state = { meetings: [], bots: [], current: null, segEls: [], pollTimer: null, selected: new Set() };
+const state = { meetings: [], bots: [], current: null, segEls: [], pollTimer: null, selected: new Set(), labelSet: null };
+// Erklaerung, die am Meeting-Ergebnis und in den Einstellungen steht, wenn die Heuristik lief.
+const LLM_HINT = "Diese Zusammenfassung wurde mit Regeln erstellt (ohne Sprachmodell). Ein lokales Sprachmodell schreibt Übersicht, Entscheidungen und Aufgaben – es läuft auf diesem Rechner, ca. 5 GB.";
 const ACTIVE_BOT = ["scheduled", "joining", "waiting_admit", "recording", "stopping"];
 const BOT_STATUS = {
   scheduled: "geplant", joining: "tritt bei", waiting_admit: "wartet auf Einlass", recording: "nimmt auf",
@@ -99,39 +101,202 @@ function tsLink(sec, label) {
 // --------------------------------------------------------- Meeting-Liste
 async function loadMeetings() {
   state.meetings = await api("/api/meetings");
+  if (!state.labelSet) {
+    try { state.labelSet = await api("/api/labels"); } catch { state.labelSet = null; }
+  }
+  renderLabelFilter();
+  renderList();
+  await loadBots();
+  schedulePoll();
+}
+
+// Sortierung/Filter der Liste – als Drop-down oben in der Sidebar, damit es nicht
+// dauerhaft Platz wegnimmt; die Wahl liegt lokal im Browser (localStorage).
+function listPrefs() {
+  try {
+    return { sort: localStorage.getItem("koprotokoll-sort") || "new",
+             filter: localStorage.getItem("koprotokoll-filter") || "all",
+             label: localStorage.getItem("koprotokoll-filter-label") || "" };
+  } catch { return { sort: "new", filter: "all", label: "" }; }
+}
+
+try {
+  $("#sort-order").value = localStorage.getItem("koprotokoll-sort") || "new";
+  $("#filter-status").value = localStorage.getItem("koprotokoll-filter") || "all";
+} catch { /* ohne Browserspeicher bleiben die Vorgabewerte stehen */ }
+$("#sort-order").addEventListener("change", (e) => {
+  try { localStorage.setItem("koprotokoll-sort", e.target.value); } catch { /* optional */ }
+  renderList();
+});
+$("#filter-status").addEventListener("change", (e) => {
+  try { localStorage.setItem("koprotokoll-filter", e.target.value); } catch { /* optional */ }
+  renderList();
+});
+$("#filter-label").addEventListener("change", (e) => {
+  try { localStorage.setItem("koprotokoll-filter-label", e.target.value); } catch { /* optional */ }
+  renderList();
+});
+
+// Label-Filter-Optionen: alle Labels des aktiven Sets plus die im Bestand vergebenen.
+// Werte: "" = alle, "none" = ohne Label, "name" = nur dieses Label, "!name" = alles außer.
+function renderLabelFilter() {
+  const sel = $("#filter-label");
+  if (!sel) return;
+  const pref = listPrefs().label;
+  const names = new Set((state.labelSet?.labels || []).map((l) => l.name));
+  for (const m of state.meetings) for (const l of m.labels || []) names.add(l);
+  const opts = [h("option", { value: "" }, "Alle Labels"),
+                h("option", { value: "none" }, "Ohne Label")];
+  for (const n of [...names].sort((a, b) => a.localeCompare(b, "de"))) {
+    opts.push(h("option", { value: n }, `Nur „${n}“`));
+    opts.push(h("option", { value: "!" + n }, `Alles außer „${n}“`));
+  }
+  sel.replaceChildren(...opts);
+  sel.value = [...sel.options].some((o) => o.value === pref) ? pref : "";
+}
+
+function labelMatches(m, lf) {
+  const labels = m.labels || [];
+  if (!lf) return true;
+  if (lf === "none") return labels.length === 0;
+  if (lf.startsWith("!")) return !labels.includes(lf.slice(1));
+  return labels.includes(lf);
+}
+
+async function classifyMeeting(id) {
+  const r = await api(`/api/meetings/${id}/classify`, jsonOpts("POST", {}));
+  toast(r.labels?.length ? `Labels: ${r.labels.join(", ")}` : "Keine Labels über der Schwelle.");
+  await loadMeetings();
+  if (state.current?.id === id) await openMeeting(id);
+}
+
+$("#classify-all").addEventListener("click", async () => {
+  const r = await api("/api/meetings/classify-all", jsonOpts("POST", { only_unlabeled: false }));
+  toast(`${r.classified} Meetings neu klassifiziert, ${r.skipped} übersprungen.`);
+  await loadMeetings();
+});
+$("#m-classify").addEventListener("click", () => {
+  if (state.current) classifyMeeting(state.current.id);
+});
+
+function normText(s) {
+  return (s || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+}
+
+// Vorschau nur anzeigen, wenn sie den Titel nicht nur wiederholt (Titel = erste Wörter).
+function previewOf(m) {
+  const p = normText(m.preview), t = normText(m.title);
+  if (!p || !t || t.includes(p) || p.includes(t)) return "";
+  return m.preview;
+}
+
+function visibleMeetings() {
+  const { sort, filter, label } = listPrefs();
+  const view = state.meetings.filter((m) =>
+    (filter === "all" ? true
+      : filter === "processing" ? !["done", "error"].includes(m.status)
+      : m.status === filter) && labelMatches(m, label));
+  const by = {
+    new: (a, b) => b.created_at - a.created_at,
+    old: (a, b) => a.created_at - b.created_at,
+    title: (a, b) => a.title.localeCompare(b.title, "de"),
+    duration: (a, b) => (b.duration || 0) - (a.duration || 0),
+  }[sort] || ((a, b) => b.created_at - a.created_at);
+  return [...view].sort(by);
+}
+
+function renderList() {
   const list = $("#meeting-list");
-  list.replaceChildren(...state.meetings.map((m) => {
-    const sub = m.status === "done"
-      ? `${new Date(m.created_at * 1000).toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short" })} · ${fmt(m.duration)}`
+  const items = visibleMeetings().map((m) => {
+    const when = new Date(m.created_at * 1000);
+    const dateFull = when.toLocaleString("de-DE", { dateStyle: "short", timeStyle: "short" });
+    const dateShort = `${when.toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit" })} ${when.toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })}`;
+    const info = m.status === "done"
+      ? fmt(m.duration)
       : `${STATUS[m.status] || m.status}${m.status !== "error" ? ` · ${Math.round(m.progress * 100)} %` : ""}`;
+    const preview = previewOf(m);
     return h("div", {
-      class: "m-item" + (state.current?.id === m.id ? " active" : ""),
-      onclick: () => openMeeting(m.id),
+      class: "m-item" + (state.current?.id === m.id ? " active" : "") + (state.selected.has(m.id) ? " selected" : ""),
+      "data-id": String(m.id),
+      onclick: (e) => {
+        // Nach einem Long-press-Menü darf der folgende Klick das Meeting nicht öffnen.
+        if (suppressClickOnce) { suppressClickOnce = false; return; }
+        // Auswahlmodus (ab der ersten Markierung): Tippen irgendwo auf die Zeile
+        // schaltet die Markierung um, statt das Meeting zu öffnen.
+        if (state.selected.size > 0) toggleSelect(m.id, e.currentTarget);
+        else openMeeting(m.id);
+      },
+      oncontextmenu: (e) => {
+        e.preventDefault();
+        openItemMenu(m, e.clientX, e.clientY, e.currentTarget);
+      },
+      onpointerdown: (e) => startLongPress(e, m),
+      onpointermove: cancelLongPressMove,
+      onpointerup: cancelLongPress,
+      onpointercancel: cancelLongPress,
     },
       h("input", {
         type: "checkbox", class: "m-check", title: "Zum Sammellöschen markieren",
         checked: state.selected.has(m.id) || null,
         onclick: (e) => e.stopPropagation(),
-        onchange: (e) => {
-          if (e.target.checked) state.selected.add(m.id); else state.selected.delete(m.id);
-          renderBulkBar();
-        },
+        onchange: (e) => toggleSelect(m.id, e.target),
       }),
-      h("div", { class: "m-body" }, h("div", { class: "t" }, m.title), h("div", { class: "s" }, sub)));
-  }));
+      h("div", { class: "m-body" },
+        h("div", { class: "t" }, m.title),
+        preview ? h("div", { class: "p", title: m.preview }, `„${preview}“`) : null,
+        h("div", { class: "s" },
+          ...(m.labels || []).map((l) => h("span", { class: "chip" }, l)),
+          m.target ? h("span", { class: "chip", title: `Ziel: ${m.target}` }, m.target) : null,
+          h("span", { class: "s-date" }, `${dateFull} · `),
+          h("span", { class: "s-info" }, info))),
+      h("span", { class: "m-date", title: dateFull }, dateShort));
+  });
+  if (!items.length) items.push(h("div", { class: "muted small", style: "padding:8px 10px" },
+    state.meetings.length
+      ? "Keine Meetings passen zum Filter."
+      : "Noch keine Meetings – oben „Aufnehmen“, „Hochladen“ oder einen Meet-Link für den Bot nutzen."));
+  list.replaceChildren(...items);
   renderBulkBar();
-  const busy = state.meetings.some((m) => !["done", "error"].includes(m.status));
-  await loadBots();
-  const botsBusy = state.bots.some((b) => ACTIVE_BOT.includes(b.status));
-  clearTimeout(state.pollTimer);
-  if (busy || botsBusy) state.pollTimer = setTimeout(refresh, botsBusy && !busy ? 3000 : 1500);
 }
+
+// Liste aktualisieren sich von selbst: im Hintergrund-Tab pausiert, beim
+// Sichtbarwerden sofort; im Leerlauf alle 5 s, während Verarbeitung/Bot aktiv 1,5–3 s.
+function schedulePoll() {
+  clearTimeout(state.pollTimer);
+  if (document.hidden) return;
+  const busy = state.meetings.some((m) => !["done", "error"].includes(m.status));
+  const botsBusy = state.bots.some((b) => ACTIVE_BOT.includes(b.status));
+  state.pollTimer = setTimeout(refresh, busy ? 1500 : botsBusy ? 3000 : 5000);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) refresh().catch(() => { /* Server evtl. nicht erreichbar */ });
+});
 
 function renderBulkBar() {
   const n = state.selected.size;
   $("#m-bulk").hidden = n === 0;
   $("#m-bulk-count").textContent = n ? `${n} ausgewählt` : "";
 }
+
+// Markierung eines Listeneintrags umschalten – egal ob über das Kästchen oder,
+// im Auswahlmodus, über einen Tipp irgendwo auf die Zeile.
+function toggleSelect(id, el) {
+  if (state.selected.has(id)) state.selected.delete(id); else state.selected.add(id);
+  const item = el?.closest?.(".m-item");
+  if (item) {
+    item.classList.toggle("selected", state.selected.has(id));
+    const check = item.querySelector(".m-check");
+    if (check) check.checked = state.selected.has(id);
+  }
+  renderBulkBar();
+}
+
+$("#m-bulk-done").addEventListener("click", async () => {
+  state.selected.clear();
+  renderBulkBar();
+  await loadMeetings();
+});
 
 $("#m-bulk-delete").addEventListener("click", async () => {
   const ids = [...state.selected];
@@ -147,6 +312,146 @@ $("#m-bulk-delete").addEventListener("click", async () => {
   state.selected.clear();
   await loadMeetings();
 });
+
+// ------------------------------------------------- Schnellmenü (Long-press / Rechtsklick)
+// Länger auf einen Listeneintrag halten (Touch) oder Rechtsklick (Maus) öffnet
+// Schnellaktionen wie „Transkript kopieren“, ohne das Meeting zu öffnen.
+const LONG_PRESS_MS = 550;
+let lpTimer = null, lpOrigin = null, suppressClickOnce = false;
+let ctxMenu = null, ctxItem = null, toastEl = null, toastTimer = null;
+
+function startLongPress(e, m) {
+  if (e.pointerType === "mouse" && e.button !== 0) return;
+  const item = e.currentTarget;
+  lpOrigin = { x: e.clientX, y: e.clientY };
+  clearTimeout(lpTimer);
+  lpTimer = setTimeout(() => {
+    lpTimer = null;
+    // Der Browser feuert nach dem Loslassen noch einen Klick auf die Zeile –
+    // der darf das Meeting nicht öffnen, wenn gerade das Menü aufging.
+    suppressClickOnce = true;
+    setTimeout(() => { suppressClickOnce = false; }, 800);
+    openItemMenu(m, lpOrigin.x, lpOrigin.y, item);
+  }, LONG_PRESS_MS);
+}
+
+function cancelLongPress() { clearTimeout(lpTimer); lpTimer = null; }
+
+function cancelLongPressMove(e) {
+  if (lpTimer && lpOrigin && Math.hypot(e.clientX - lpOrigin.x, e.clientY - lpOrigin.y) > 10) cancelLongPress();
+}
+
+function closeItemMenu() {
+  if (ctxMenu) { ctxMenu.remove(); ctxMenu = null; }
+  if (ctxItem) { ctxItem.classList.remove("ctx-open"); ctxItem = null; }
+}
+
+function openItemMenu(m, x, y, itemEl) {
+  closeItemMenu();
+  ctxItem = itemEl || null;
+  if (ctxItem) ctxItem.classList.add("ctx-open");
+  const entry = (label, fn, opts = {}) => h("button", {
+    type: "button", role: "menuitem", ...opts,
+    onclick: async () => { closeItemMenu(); try { await fn(); } catch (err) { toast(err.message, true); } },
+  }, label);
+  ctxMenu = h("div", { class: "ctx-menu", role: "menu", "aria-label": `Aktionen für „${m.title}“` },
+    h("div", { class: "ctx-title" }, m.title),
+    entry("Öffnen", () => openMeeting(m.id)),
+    entry("Transkript kopieren", async () => {
+      const text = await apiText(`/api/meetings/${m.id}/export?format=txt`);
+      if (!text.trim()) return toast("Noch kein Transkript vorhanden.");
+      if (await copyText(text)) toast("Transkript in die Zwischenablage kopiert.");
+      else toast("Kopieren nicht möglich – bitte im Meeting manuell markieren.", true);
+    }),
+    entry("Zusammenfassung kopieren", async () => {
+      const full = await api(`/api/meetings/${m.id}`);
+      if (!full.summary) return toast("Noch keine Zusammenfassung vorhanden.");
+      if (await copyText(summaryText(full))) toast("Zusammenfassung in die Zwischenablage kopiert.");
+      else toast("Kopieren nicht möglich – bitte im Meeting manuell markieren.", true);
+    }, { disabled: m.status !== "done" || null }),
+    entry("Transkript als Textdatei speichern",
+      () => { window.location = withKey(`/api/meetings/${m.id}/export?format=txt`); }),
+    entry("Neu klassifizieren", () => classifyMeeting(m.id), { disabled: !["done", "error"].includes(m.status) || null }),
+    h("div", { class: "ctx-sep" }),
+    entry(state.selected.has(m.id) ? "Markierung aufheben" : "Zum Sammellöschen markieren",
+      () => toggleSelect(m.id, itemEl)),
+    entry("Löschen", () => deleteMeeting(m.id, m.title), { class: "danger" }));
+  document.body.append(ctxMenu);
+  // Menü im Viewport halten (bei Long-press am unteren Rand über dem Finger öffnen).
+  const rect = ctxMenu.getBoundingClientRect();
+  ctxMenu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - rect.width - 8))}px`;
+  ctxMenu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - rect.height - 8))}px`;
+  ctxMenu.querySelector("button:not([disabled])")?.focus();
+}
+
+document.addEventListener("pointerdown", (e) => {
+  if (ctxMenu && !ctxMenu.contains(e.target)) closeItemMenu();
+}, true);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeItemMenu(); });
+window.addEventListener("scroll", () => closeItemMenu(), true);
+window.addEventListener("resize", () => closeItemMenu());
+
+// Text-Antwort der API (z. B. Export als txt) – Schlüssel wie bei api().
+async function apiText(path) {
+  const headers = {};
+  if (apiKey()) headers.Authorization = `Bearer ${apiKey()}`;
+  const res = await fetch(withKey(path), { headers });
+  if (!res.ok) {
+    let msg = res.statusText;
+    try { msg = (await res.json()).detail || msg; } catch { /* ignore */ }
+    throw new Error(msg);
+  }
+  return res.text();
+}
+
+// Zwischenablage – navigator.clipboard braucht einen sicheren Kontext (localhost
+// zählt dazu); als Fallback dient execCommand.
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; }
+  catch { /* Fallback unten */ }
+  const ta = h("textarea", { style: "position:fixed;top:0;left:0;opacity:0" }, text);
+  document.body.append(ta);
+  ta.focus();
+  ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch { ok = false; }
+  ta.remove();
+  return ok;
+}
+
+// Zusammenfassung als Klartext – dieselben Inhalte wie im Markdown-Export.
+function summaryText(m) {
+  const s = m.summary || {};
+  const out = [m.title, ""];
+  if (s.overview) out.push(s.overview, "");
+  if (s.keywords?.length) out.push(`Stichwörter: ${s.keywords.join(", ")}`, "");
+  if (s.outline?.length) {
+    out.push("Gliederung:");
+    for (const o of s.outline) {
+      out.push(`- ${o.time ? `${o.time} ` : ""}${o.topic}`);
+      for (const n of o.notes || []) out.push(`  - ${n}`);
+    }
+    out.push("");
+  }
+  for (const [key, label] of [["decisions", "Entscheidungen"], ["questions", "Offene Fragen"]]) {
+    if (s[key]?.length) { out.push(`${label}:`); for (const x of s[key]) out.push(`- ${x}`); out.push(""); }
+  }
+  if (s.action_items?.length) {
+    out.push("Action Items:");
+    for (const a of s.action_items) out.push(`- [ ] ${a.owner ? `${a.owner}: ` : ""}${a.task}${a.due ? ` (Frist: ${a.due})` : ""}`);
+  }
+  return out.join("\n").trim() + "\n";
+}
+
+// Kleine Rückmeldung unten am Bildschirm (z. B. „Transkript kopiert“).
+function toast(msg, isError = false) {
+  if (!toastEl) { toastEl = h("div", { id: "toast", role: "status" }); document.body.append(toastEl); }
+  toastEl.textContent = msg;
+  toastEl.classList.toggle("error", isError);
+  toastEl.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2600);
+}
 
 async function refresh() {
   await loadMeetings();
@@ -180,11 +485,18 @@ async function openMeeting(id, { keepTab = false, seekTo = null } = {}) {
   } else if (diarization?.status === "disabled") {
     diarizationText = "Sprechererkennung deaktiviert.";
   }
+  const own = diarization?.own_voice;
+  const ownText = own?.status === "collapsed"
+    ? `Eigene Stimme erkannt (${Math.round((own.share || 0) * 100)} % Redeanteil) – als „Ich“ zusammengefasst`
+    : own?.status === "single" ? "Nur eine Stimme erkannt – als „Ich“ übernommen" : null;
   $("#m-meta").textContent = [created, m.duration ? fmt(m.duration) : null,
+    m.labels?.length ? `Labels: ${m.labels.join(", ")}` : null,
+    m.meta?.classification ? `Klassifikation: ${m.meta.classification.engine}` : null,
+    m.meta?.target ? `Ziel: ${m.meta.target}${m.meta?.target_source === "voice" ? " (am Anfang angesagt)" : ""}` : null,
     Object.keys(m.speakers).length ? `${Object.keys(m.speakers).length} Sprecher` : null,
     m.meta?.asr_language ? `Transkriptionsmodus: ${LANGUAGE_LABELS[m.meta.asr_language] || m.meta.asr_language}` : null,
     m.meta?.stop_reason === "silence" ? "Automatisch nach 5 Minuten ohne Sprache gestoppt" : null,
-    diarizationText,
+    diarizationText, ownText,
     m.summary?.engine ? `Zusammenfassung: ${m.summary.engine}` : null, m.summary?.warning, m.summary?.external_service ? `Auswertung durch externen Dienst: ${m.summary.external_service}` : null].filter(Boolean).join(" · ");
 
   const done = m.status === "done";
@@ -194,6 +506,7 @@ async function openMeeting(id, { keepTab = false, seekTo = null } = {}) {
   }
   $("#t-retranscribe").disabled = !["done", "error"].includes(m.status);
   $("#t-language").disabled = !["done", "error"].includes(m.status);
+  $("#m-classify").disabled = !["done", "error"].includes(m.status);
   $("#m-progress").hidden = done;
   if (!done) {
     $("#m-progress-bar").style.transform = `scaleX(${Math.max(0, Math.min(1, m.progress))})`;
@@ -220,8 +533,8 @@ async function openMeeting(id, { keepTab = false, seekTo = null } = {}) {
   if (changedMeeting) await renderDraftTargets();
   if (changedMeeting) $("#ask-answer").replaceChildren();
   if (!keepTab) showTab(done ? "summary" : "transcript");
-  document.querySelectorAll(".m-item").forEach((el, i) =>
-    el.classList.toggle("active", state.meetings[i]?.id === id));
+  document.querySelectorAll(".m-item").forEach((el) =>
+    el.classList.toggle("active", el.dataset.id === String(id)));
   if (seekTo !== null) { showTab("transcript"); seek(seekTo); }
 }
 
@@ -308,6 +621,12 @@ function renderSummary() {
   ];
   if (m.meta.summary_speakers_changed) {
     left.unshift(h("p", { role: "status", class: "muted" }, "Die Sprecherzuordnung wurde geändert. Die vorhandene Zusammenfassung bei Bedarf über „Zusammenfassung neu erstellen“ aktualisieren."));
+  }
+  if (s.engine === "heuristik") {
+    // Ergebnis ohne Sprachmodell sichtbar als solches kennzeichnen (#57).
+    left.unshift(h("div", { class: "card llm-hint" },
+      h("p", {}, LLM_HINT),
+      h("button", { type: "button", class: "primary", onclick: openLlmSetup }, "Sprachmodell einrichten")));
   }
   if (s.action_items?.length) {
     left.push(h("div", { class: "card" }, h("h3", {}, `Action Items (${s.action_items.length})`),
@@ -486,16 +805,22 @@ $("#m-export").addEventListener("change", (e) => {
   e.target.value = "";
 });
 
-$("#m-delete").addEventListener("click", async () => {
-  if (!state.current || !confirm(`„${state.current.title}“ wirklich löschen?`)) return;
-  const id = state.current.id;
+// Löschen – aus der Detailansicht und aus dem Schnellmenü der Liste.
+async function deleteMeeting(id, title) {
+  if (!confirm(`„${title}“ wirklich löschen?`)) return;
   await api(`/api/meetings/${id}`, { method: "DELETE" });
   state.selected.delete(id);
-  state.current = null;
-  $("#player").removeAttribute("src");
-  showView("empty");
-  history.replaceState(null, "", "#");
+  if (state.current?.id === id) {
+    state.current = null;
+    $("#player").removeAttribute("src");
+    showView("empty");
+    history.replaceState(null, "", "#");
+  }
   await loadMeetings();
+}
+
+$("#m-delete").addEventListener("click", () => {
+  if (state.current) return deleteMeeting(state.current.id, state.current.title);
 });
 
 $("#bm-form").addEventListener("submit", async (e) => {
@@ -590,13 +915,14 @@ $("#t-language-form").addEventListener("submit", async (event) => {
   }
 });
 
-async function uploadBlob(blob, filename, title, numSpeakers, language, stopReason) {
+async function uploadBlob(blob, filename, title, numSpeakers, language, stopReason, target) {
   const fd = new FormData();
   fd.append("file", blob, filename);
   fd.append("title", title || "");
   if (numSpeakers) fd.append("num_speakers", numSpeakers);
   if (language) fd.append("language", language);
   if (stopReason) fd.append("stop_reason", stopReason);
+  if (target) fd.append("target", target);
   const m = await api("/api/meetings", { method: "POST", body: fd });
   await loadMeetings();
   await openMeeting(m.id);
@@ -611,7 +937,7 @@ $("#upload-form").addEventListener("submit", async (e) => {
   if (e.submitter?.value !== "ok") return;
   const file = $("#up-file").files[0];
   if (!file) return;
-  try { await uploadBlob(file, file.name, $("#up-title").value, $("#up-speakers").value, $("#up-language").value); }
+  try { await uploadBlob(file, file.name, $("#up-title").value, $("#up-speakers").value, $("#up-language").value, null, $("#up-target").value.trim()); }
   catch (err) { alert(`Upload fehlgeschlagen: ${err.message}`); }
   e.target.reset();
 });
@@ -619,6 +945,82 @@ $("#upload-form").addEventListener("submit", async (e) => {
 // ---------------------------------------------------------- Aufnahme
 const rec = { recorder: null, streams: [], chunks: [], start: 0, timer: null, ctx: null, raf: null, hardware: false,
   speechTimer: null, speechSession: 0, autoStopped: false, external: false, poll: null, lastStatus: null, lastKey: "" };
+
+// Nur auf iPhone/iPad: beim Aufnahme-Start laufende Wiedergabe (z. B. Musik-App)
+// pausieren/ducken, damit sie während der Aufnahme nicht plötzlich laut durchläuft.
+// Auf dem Mac wird nichts angefasst – dort laufen die Audioquellen für Koprotokoll.
+const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent)
+  || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+let duckCtx = null, duckOsc = null, duckEl = null;
+const duckedMedia = [];
+
+// Stummes WAV (0,25 s) – als loopendes Audio mit Lautstärke 0.
+function silentWavDataUri() {
+  const sr = 8000, len = sr / 4;
+  const data = new Uint8Array(44 + len);
+  const dv = new DataView(data.buffer);
+  const wstr = (off, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(off + i, s.charCodeAt(i)); };
+  wstr(0, "RIFF"); dv.setUint32(4, 36 + len, true); wstr(8, "WAVE");
+  wstr(12, "fmt "); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+  dv.setUint32(24, sr, true); dv.setUint32(28, sr, true); dv.setUint16(32, 1, true); dv.setUint16(34, 8, true);
+  wstr(36, "data"); dv.setUint32(40, len, true);
+  let bin = "";
+  for (const b of data) bin += String.fromCharCode(b);
+  return `data:audio/wav;base64,${btoa(bin)}`;
+}
+
+// Zwei Hebel, damit externe Wiedergabe (Musik-App) auf iOS nicht durch die Aufnahme
+// schallt: (1) aktiver AudioContext mit stummem Oszillator – hält die Audio-Session
+// und unterbricht fremde Wiedergabe; (2) stummes Loop-Audio als Reserve.
+// Beides synchron im Klick-Gestus starten, damit iOS die Aktivierung akzeptiert.
+function duckOtherAudio() {
+  if (!isIOS) return;
+  document.querySelectorAll("audio, video").forEach((el) => {
+    if (!el.paused && !el.ended) { el.pause(); duckedMedia.push(el); }
+  });
+  try {
+    if (duckCtx && duckCtx.state === "closed") duckCtx = null;
+    duckCtx = duckCtx || new AudioContext();
+    duckCtx.resume().catch(() => { /* erst bei Interaktion erlaubt */ });
+    if (!duckOsc) {
+      duckOsc = duckCtx.createOscillator();
+      const gain = duckCtx.createGain();
+      gain.gain.value = 0;
+      duckOsc.connect(gain);
+      gain.connect(duckCtx.destination);
+      duckOsc.start();
+    }
+  } catch { duckCtx = null; duckOsc = null; }
+  try {
+    if (!duckEl) {
+      duckEl = new Audio(silentWavDataUri());
+      duckEl.loop = true;
+      duckEl.volume = 0;
+      duckEl.setAttribute("playsinline", "");
+    }
+    duckEl.play().catch(() => { /* Autoplay-Policy */ });
+  } catch { duckEl = null; }
+}
+
+function unduckOtherAudio() {
+  if (duckEl) { duckEl.pause(); duckEl.removeAttribute("src"); duckEl = null; }
+  if (duckOsc) { try { duckOsc.stop(); } catch { /* bereits gestoppt */ } duckOsc = null; }
+  if (duckCtx) duckCtx.suspend().catch(() => { /* ignore */ });
+  while (duckedMedia.length) duckedMedia.pop().play().catch(() => { /* Wiedergabe nicht erlaubt */ });
+}
+
+// Rückmeldung im Aufnahme-Dialog, ob das Ducking gegriffen hat (nur iOS relevant).
+function updateDuckStatus() {
+  const el = $("#rec-duck-status");
+  if (!el) return;
+  if (!isIOS) { el.hidden = true; return; }
+  el.hidden = false;
+  const ok = (duckEl && !duckEl.paused) || (duckCtx && duckCtx.state === "running");
+  el.textContent = ok
+    ? "Musik-Pause aktiv – externe Wiedergabe wird während der Aufnahme unterdrückt."
+    : "Musik-Pause nicht aktiv – falls etwas läuft (z. B. SoundCloud), bitte kurz pausieren.";
+  el.classList.toggle("muted", ok);
+}
 
 function watchBrowserSpeech(analyser) {
   const session = ++rec.speechSession;
@@ -779,6 +1181,8 @@ $("#rec-device").addEventListener("change", updateCaptureHelp);
 async function startRecording() {
   rec.autoStopped = false;
   $("#rec-silence-status").textContent = "Stoppt nach 5 Minuten ohne erkannte Sprache und wertet die Aufnahme aus.";
+  // Nur iPhone: externe Wiedergabe (Musik) für die Dauer der Aufnahme ducken.
+  duckOtherAudio();
   if ($("#rec-method").value === "hardware") {
     const device = $("#rec-device").value;
     if (!device) throw new Error("Bitte einen Audioeingang auswählen.");
@@ -789,13 +1193,16 @@ async function startRecording() {
       language: $("#rec-language").value,
       channels: 2,
       sample_rate: 48000,
+      target: $("#rec-target").value.trim(),
     }));
     startCaptureView(state, false);
+    updateDuckStatus();
     return;
   }
   const mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
   rec.streams = [mic];
-  rec.ctx = new AudioContext({ sampleRate: 48000 });
+  // Auf iOS den Ducking-Context wiederverwenden statt einen zweiten AudioContext zu öffnen.
+  rec.ctx = (isIOS && duckCtx && duckCtx.state !== "closed") ? duckCtx : new AudioContext({ sampleRate: 48000 });
   const dest = rec.ctx.createMediaStreamDestination();
   const analyser = rec.ctx.createAnalyser();
   analyser.fftSize = 32768;
@@ -812,6 +1219,10 @@ async function startRecording() {
   rec.recorder = new MediaRecorder(dest.stream, { mimeType: MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "" });
   rec.recorder.ondataavailable = (ev) => ev.data.size && rec.chunks.push(ev.data);
   rec.recorder.start(1000);
+  // Nach getUserMedia erneut ducken – der Session-Wechsel kann externe Wiedergabe
+  // wieder aufgenommen haben.
+  duckOtherAudio();
+  updateDuckStatus();
   watchBrowserSpeech(analyser);
   $("#rec-language").disabled = true;
   rec.start = Date.now();
@@ -839,13 +1250,16 @@ function drawLevel(analyser) {
 }
 
 function cleanupRecording() {
+  unduckOtherAudio();
+  $("#rec-duck-status").hidden = true;
   clearTimeout(rec.speechTimer);
   rec.speechSession++;
   clearInterval(rec.timer);
   clearTimeout(rec.raf);
   cancelAnimationFrame(rec.raf);
   rec.streams.forEach((s) => s.getTracks().forEach((t) => t.stop()));
-  rec.ctx?.close();
+  if (rec.ctx && rec.ctx !== duckCtx) rec.ctx.close();
+  rec.ctx = null;
   rec.recorder = null;
   rec.hardware = false;
   rec.external = false;
@@ -862,14 +1276,18 @@ function cleanupRecording() {
   $("#rec-time").textContent = "00:00";
 }
 
-$("#btn-record").addEventListener("click", async () => {
+// Aufnahme-Dialog öffnen – per Klick und per Deep-Link #record (z. B. iPhone-Kurzbefehl).
+async function openRecordDialog() {
   $("#rec-language").value = preferredLanguage();
   $("#rec-speakers").value = preferredSpeakers();
+  $("#rec-duck-note").hidden = !isIOS;
   selectRecordingMethod();
   $("#dlg-record").showModal();
   if (rec.lastStatus) applyCaptureStatus(rec.lastStatus);
   await loadCaptureDevices();
-});
+}
+
+$("#btn-record").addEventListener("click", () => openRecordDialog());
 $("#rec-start").addEventListener("click", () => startRecording().catch((err) => {
   cleanupRecording();
   alert(`Aufnahme nicht möglich: ${err.message}`);
@@ -898,9 +1316,10 @@ $("#rec-stop").addEventListener("click", () => {
     const language = $("#rec-language").value;
     const speakers = $("#rec-speakers").value;
     const stopReason = rec.autoStopped ? "silence" : null;
+    const target = $("#rec-target").value.trim();
     cleanupRecording();
     $("#dlg-record").close();
-    try { await uploadBlob(blob, "aufnahme.webm", title, speakers, language, stopReason); } catch (err) { alert(`Upload fehlgeschlagen: ${err.message}`); }
+    try { await uploadBlob(blob, "aufnahme.webm", title, speakers, language, stopReason, target); } catch (err) { alert(`Upload fehlgeschlagen: ${err.message}`); }
   };
   r.stop();
 });
@@ -911,8 +1330,16 @@ $("#dlg-record").addEventListener("cancel", (e) => { if (rec.hardware || rec.rec
 function showView(name) {
   for (const v of ["empty", "meeting", "integrations"]) $(`#${v}`).hidden = v !== name;
   $("#btn-integrations").classList.toggle("active", name === "integrations");
+  // Auf dem Handy ist die Liste die Startansicht; Meeting/Integrationen sind eigene Vollbild-Ansichten.
+  document.body.classList.toggle("detail", name !== "empty");
   if (name !== "meeting") document.querySelectorAll(".m-item").forEach((el) => el.classList.remove("active"));
 }
+
+// Zurück zur Liste (nur auf dem Handy sichtbar): Hash zurücksetzen, route() zeigt die Listenansicht.
+$("#m-back").addEventListener("click", () => {
+  if (location.hash && location.hash !== "#") location.hash = "#";
+  else showView("empty");
+});
 
 // ---------------------------------------------------------- Bots
 async function loadBots() {
@@ -1274,13 +1701,13 @@ $("#ics-form").addEventListener("submit", async (e) => {
 
 async function renderUpcoming() {
   const events = await api("/api/upcoming");
-  const list = $("#upcoming-list");
+  const lists = [$("#upcoming-list"), $("#upcoming-list-mobile")].filter(Boolean);
   if (!events.length) {
-    list.replaceChildren(h("li", { class: "muted small" },
+    for (const list of lists) list.replaceChildren(h("li", { class: "muted small" },
       "Keine Termine in den nächsten 7 Tagen. Verbundene Kalender werden automatisch angezeigt."));
     return;
   }
-  list.replaceChildren(...events.map((e) => {
+  for (const list of lists) list.replaceChildren(...events.map((e) => {
     const when = new Date(e.start * 1000).toLocaleString("de-DE",
       { weekday: "short", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
     return h("li", {},
@@ -1344,7 +1771,11 @@ async function route() {
     await openMeeting(+m[1], { seekTo: timestamp !== null && Number.isFinite(timestamp) && timestamp >= 0 ? timestamp : null }).catch(() => showView("empty"));
   }
   else if (hash.startsWith("#integrations")) await openIntegrations();
-  else { showView("empty"); await renderUpcoming(); }
+  // Deep-Link #record: Aufnahme-Dialog direkt öffnen (iPhone-Kurzbefehl: erst Musik
+  // pausieren, dann diese URL öffnen).
+  else if (hash.startsWith("#record")) { showView("empty"); await loadMeetings(); await openRecordDialog(); }
+  // Zurück in der Listenansicht (z. B. „Zurück" vom Handy): Liste frischen Stand laden.
+  else { showView("empty"); await loadMeetings(); await renderUpcoming(); }
 }
 window.addEventListener("hashchange", () => route());
 
@@ -1389,7 +1820,7 @@ async function renderLocalModel() {
         await renderLocalModel();
       } catch (err) { message.textContent = err.message; }
     };
-    const provider = h("select", { "aria-label": "Anbieter" }, ...[["ollama", "Ollama lokal"], ["openai", "OpenAI"], ["other", "Anderer OpenAI-kompatibler Server"]].map(([value, label]) => h("option", { value }, label)));
+    const provider = h("select", { "aria-label": "Anbieter" }, ...[["ollama", "Ollama lokal"], ["mistral", "Mistral API"], ["openai", "OpenAI"], ["other", "Anderer OpenAI-kompatibler Server"]].map(([value, label]) => h("option", { value }, label)));
     provider.value = config.provider;
     const url = h("input", { "aria-label": "Basis-URL", value: config.url });
     const name = h("input", { "aria-label": "Modellname", value: config.model });
@@ -1397,7 +1828,7 @@ async function renderLocalModel() {
     const remove = h("input", { type: "checkbox" });
     const timeout = h("input", { type: "number", "aria-label": "Timeout in Sekunden", value: config.timeout, min: "0.01", max: "3600", step: "any" });
     const confirm = h("input", { type: "checkbox" });
-    provider.onchange = () => { if (provider.value === "openai") url.value = "https://api.openai.com/v1"; if (provider.value === "ollama") url.value = "http://localhost:11434/v1"; confirm.checked = false; };
+    provider.onchange = () => { if (provider.value === "openai") url.value = "https://api.openai.com/v1"; if (provider.value === "mistral") url.value = "https://api.mistral.ai/v1"; if (provider.value === "ollama") url.value = "http://localhost:11434/v1"; confirm.checked = false; };
     url.oninput = () => { confirm.checked = false; };
     model.onchange = () => { name.value = model.value; };
     const providerSave = h("button", { type: "button" }, "Anbieter speichern");
@@ -1411,6 +1842,8 @@ async function renderLocalModel() {
     const test = h("button", { type: "button" }, "Gespeicherten Anbieter testen");
     test.onclick = async () => { try { const result = await api("/api/llm/test", { method: "POST" }); message.textContent = `Server: ${result.server_reachable ? "erreichbar" : "nicht erreichbar"} · Modell: ${result.model_present ? "vorhanden" : "fehlt"} · Probeaufruf: ${result.inference}`; } catch (err) { message.textContent = err.message; } };
     box.replaceChildren(h("h2", {}, "Sprachmodell"),
+      h("p", {}, "Ohne Sprachmodell erstellt die App die Zusammenfassung mit Regeln. Ein lokales Sprachmodell schreibt Übersicht, Entscheidungen und Aufgaben selbst – es läuft auf diesem Rechner (Download ca. 5 GB, bleibt lokal). Ohne Modell bleibt alles nutzbar."),
+      h("button", { type: "button", onclick: openLlmSetup }, "Sprachmodell einrichten"),
       h("p", {}, config.external ? `Externer Dienst: ${config.url} (${config.external_confirmed ? "bestätigt" : "Übertragung gesperrt"})` : "Lokaler Dienst"),
       h("p", {}, config.env_overrides.length ? `Vom Server vorgegeben: ${config.env_overrides.join(", ")}` : "Eigene Einstellungen"),
       h("label", {}, "Anbieter ", provider), h("label", {}, "Basis-URL ", url),
@@ -1429,3 +1862,136 @@ async function renderLocalModel() {
   } catch (err) { box.textContent = err.message; }
 }
 renderLocalModel();
+
+// ---------------------------------------------- Sprachmodell einrichten (#57)
+const PULL_STATUS_DE = {
+  "pulling manifest": "Manifest wird geladen",
+  "downloading": "Download läuft",
+  "verifying sha256 digest": "Prüfsumme wird kontrolliert",
+  "writing manifest": "Manifest wird geschrieben",
+  "removing any unused layers": "Unbenutzte Ebenen werden entfernt",
+  "success": "Fertig",
+};
+let llmSetupTimer = null;
+
+function stopLlmSetupPoll() {
+  if (llmSetupTimer) { clearInterval(llmSetupTimer); llmSetupTimer = null; }
+}
+
+async function openLlmSetup() {
+  const dlg = $("#dlg-llm-setup");
+  if (!dlg.open) dlg.showModal();
+  await renderLlmSetup();
+}
+
+async function renderLlmSetup(flash = null) {
+  const body = $("#llm-setup-body");
+  stopLlmSetupPoll();
+  body.replaceChildren(h("p", { role: "status" }, "Status wird geprüft …"));
+  let setup;
+  try { setup = await api("/api/llm/setup"); }
+  catch (err) { body.replaceChildren(h("p", { role: "alert" }, err.message)); return; }
+  const kids = [h("p", {},
+    "Ein lokales Sprachmodell schreibt Übersicht, Entscheidungen und Aufgaben selbst – es läuft auf diesem Rechner (Download ca. 5 GB, bleibt lokal). Ohne Modell bleibt alles nutzbar; Koprotokoll arbeitet dann mit Regeln.")];
+  if (flash) kids.unshift(h("p", { role: "status" }, flash));
+  if (setup.setup_step === "install_server") {
+    kids.push(
+      h("p", {}, `Der Server unter ${setup.url} ist nicht erreichbar. Damit ein Sprachmodell lokal laufen kann, muss zuerst einer installiert sein:`),
+      h("ol", {}, setup.instructions.map((step) => h("li", {},
+        h("b", {}, `${step.title}. `), step.text, " ",
+        step.link ? h("a", { href: step.link, target: "_blank", rel: "noopener" }, step.link_label || step.link) : null))),
+      h("div", { class: "row" }, h("button", { type: "button", onclick: () => renderLlmSetup() }, "Erneut prüfen")));
+  } else if (setup.setup_step === "check_endpoint") {
+    kids.push(
+      h("p", {}, `${setup.message} Endpunkt, Schlüssel und Erreichbarkeit lassen sich unten bzw. in den Einstellungen prüfen.`),
+      h("div", { class: "row" }, h("button", { type: "button", onclick: () => renderLlmSetup() }, "Erneut prüfen")));
+  } else if (setup.setup_step === "pull_model" || setup.setup_step === "select_model") {
+    const modelInput = h("input", { value: setup.suggested_model, "aria-label": "Modellname" });
+    const status = h("p", { role: "status", class: "muted small" }, setup.message);
+    const barWrap = h("div", { class: "progress", hidden: true },
+      h("div", { class: "bar" }, h("div")), h("span", {}, ""));
+    const start = h("button", { type: "button", class: "primary" }, "Modell laden");
+    const cancel = h("button", { type: "button" }, "Abbrechen");
+    const reset = () => { start.disabled = setup.setup_step !== "pull_model"; cancel.disabled = false; };
+    start.onclick = async () => {
+      start.disabled = true; cancel.disabled = true;
+      try {
+        await api("/api/llm/pull", jsonOpts("POST", { model: modelInput.value.trim() }));
+        barWrap.hidden = false;
+        pollLlmPull(barWrap, status, reset);
+      } catch (err) { status.textContent = err.message; reset(); }
+    };
+    cancel.onclick = async () => {
+      try { await api("/api/llm/pull/cancel", { method: "POST" }); }
+      catch (err) { status.textContent = err.message; }
+    };
+    kids.push(
+      h("p", {}, setup.setup_step === "pull_model"
+        ? `Server erreichbar (${setup.url}), aber das Modell „${setup.model}“ fehlt. Laden aus der App – ca. 5 GB, der genaue Fortschritt erscheint beim Laden; der Download bleibt auf diesem Rechner.`
+        : `Server erreichbar (${setup.url}), aber das Modell „${setup.model}“ fehlt. Dieser Anbieter lädt die App nicht selbst – bitte manuell laden und danach „Erneut prüfen“.`),
+      h("label", {}, "Modellname ", modelInput),
+      h("div", { class: "row" }, start, cancel, h("button", { type: "button", onclick: () => renderLlmSetup() }, "Erneut prüfen")),
+      barWrap, status);
+    if (setup.setup_step !== "pull_model") start.disabled = true;
+  } else if (setup.setup_step === "ready") {
+    kids.push(
+      h("p", {}, `Server erreichbar (${setup.url}) und Modell „${setup.model}“ ist vorhanden. Jetzt in der Modellliste auswählen und speichern – das nächste Meeting schreibt dann eine echte Zusammenfassung (Engine „llm:<Modell>“).`),
+      h("button", { type: "button", onclick: () => { $("#dlg-llm-setup").close(); location.hash = "#integrations"; } }, "Zur Modellauswahl"));
+  } else {
+    kids.push(h("p", {}, `${setup.message} Ohne Sprachmodell arbeitet Koprotokoll mit Regeln – alles bleibt nutzbar.`));
+  }
+
+  // Eigenen Endpunkt / Coding CLI – in jedem Zustand sichtbar, auch ohne lokalen Server.
+  kids.push(h("h3", {}, "Eigenen Endpunkt oder Coding CLI verwenden"));
+  let sources = [];
+  try { sources = (await api("/api/llm/cli-sources")).sources; } catch { sources = []; }
+  if (sources.length) {
+    for (const src of sources) {
+      const confirm = h("input", { type: "checkbox", "aria-label": "Externe Übertragung bestätigen" });
+      const importBtn = h("button", { type: "button" }, "Konfiguration übernehmen");
+      const st = h("p", { role: "status", class: "muted small" });
+      importBtn.onclick = async () => {
+        importBtn.disabled = true;
+        try {
+          await api("/api/llm/cli-import", jsonOpts("POST", { source: src.source, external_confirmed: confirm.checked }));
+          await renderLlmSetup(`Übernommen: ${src.label} · ${src.url} · Modell „${src.model}“. Jetzt in den Einstellungen den Anbieter testen und die Modellauswahl speichern.`);
+        } catch (err) { st.textContent = err.message; importBtn.disabled = false; }
+      };
+      kids.push(h("div", { class: "cli-source" },
+        h("p", {}, `${src.label}: Modell „${src.model}“, Endpunkt ${src.url} – ${src.key_available ? `Schlüssel gefunden (${src.key_source})` : "kein Schlüssel gefunden (Umgebung/Schlüsselbund)"}. Der Schlüssel wird nur lokal gespeichert und nie angezeigt.`),
+        h("label", {}, confirm, ` Transkripttext wird an ${src.url} gesendet. Ich bestätige die externe Übertragung.`),
+        h("div", { class: "row" }, importBtn), st));
+    }
+  } else {
+    kids.push(h("p", { class: "muted small" }, "Keine Coding-CLI-Konfiguration gefunden (~/.vibe/config.toml)."));
+  }
+  kids.push(h("button", { type: "button", onclick: () => { $("#dlg-llm-setup").close(); location.hash = "#integrations"; } },
+    "Eigenen Endpunkt in den Einstellungen eintragen"));
+  body.replaceChildren(...kids);
+}
+
+function pollLlmPull(barWrap, status, done) {
+  stopLlmSetupPoll();
+  const bar = barWrap.querySelector(".bar div");
+  const label = barWrap.querySelector("span");
+  llmSetupTimer = setInterval(async () => {
+    let st;
+    try { st = await api("/api/llm/pull"); } catch { stopLlmSetupPoll(); return; }
+    const frac = st.total ? st.completed / st.total : 0;
+    bar.style.transform = `scaleX(${Math.max(0, Math.min(1, frac))})`;
+    const parts = [PULL_STATUS_DE[st.status] || st.status || ""];
+    if (st.total) parts.push(`${fmtBytes(st.completed)} / ${fmtBytes(st.total)}`);
+    label.textContent = parts.filter(Boolean).join(" – ");
+    if (st.done) {
+      stopLlmSetupPoll();
+      status.textContent = st.error ? st.error
+        : st.status === "success" ? "Modell geladen. Jetzt in der Liste auswählen und speichern."
+        : "Download beendet.";
+      done();
+    } else {
+      status.textContent = "Lädt … abbrechbar über „Abbrechen“.";
+    }
+  }, 1000);
+}
+
+$("#dlg-llm-setup").addEventListener("close", stopLlmSetupPoll);

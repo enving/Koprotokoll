@@ -11,10 +11,14 @@ from typing import Callable
 from .audio import SAMPLE_RATE, load_wav, to_wav16k
 from .db import Database
 from .events import EventBus
-from .speech import Diarizer, Transcriber, build_utterances, language_mode, transcription_info
+from .speech import (Diarizer, Transcriber, build_utterances, dominant_speaker, language_mode,
+                     transcription_info)
 from .speaker_names import names_from_activity
 from .summarize import LLM, summarize
+from .classify import Classifier, KeywordClassifier, classify_meeting
 from .correction import correct
+from .labels import resolve_label_set
+from .targets import detect_target, load_targets
 
 log = logging.getLogger(__name__)
 
@@ -26,10 +30,14 @@ class Pipeline:
     def __init__(self, db: Database, media_dir: Path, transcriber: Transcriber,
                  diarizer: Diarizer | None, llm: LLM | None, events: EventBus | None = None,
                  select_transcriber: Callable[[str], Transcriber] | None = None,
-                 default_language: str = "auto"):
+                 default_language: str = "auto", dominant_share: float = 0.8,
+                 classifier: Classifier | None = None, labels_file: str | None = None):
         self.db, self.media_dir, self.events = db, media_dir, events
         self.transcriber, self.diarizer, self.llm = transcriber, diarizer, llm
         self.select_transcriber, self.default_language = select_transcriber, default_language
+        self.dominant_share = dominant_share
+        self.classifier = classifier or KeywordClassifier()
+        self.labels_file = labels_file
         self._queue: queue.Queue[int] = queue.Queue()
         self._thread = threading.Thread(target=self._run, name="pipeline", daemon=True)
         self._thread.start()
@@ -87,6 +95,7 @@ class Pipeline:
             words = transcriber.transcribe(audio, self._step(meeting_id, "transcribing"))
 
             turns = []
+            detected = 0
             diarization: dict = {"status": "disabled" if self.diarizer is None else "skipped"}
             if self.diarizer is not None and not words:
                 diarization["reason"] = "Keine Wörter erkannt; Sprechererkennung nicht ausgeführt."
@@ -123,11 +132,34 @@ class Pipeline:
             segments = build_utterances(words, turns, speaker_labels=labels)
             self.db.replace_segments(meeting_id, segments)
             current = self.db.get_meeting(meeting_id)
+            # Ich-Klassifikation (nur im Modus „Automatisch“): eine Stimme mit zu hohem
+            # Redeanteil ist die eigene – Sprachmemos landen so nicht als Fehlaufteilung.
+            own_voice = None
+            if turns and meeting.get("num_speakers") is None and diarization.get("status") == "completed":
+                top_raw, share = dominant_speaker(turns)
+                top_label = labels.get(top_raw)
+                if detected == 1:
+                    own_voice = {"status": "single", "speaker": top_label, "share": 1.0}
+                elif share >= self.dominant_share:
+                    own_voice = {"status": "collapsed", "speaker": top_label,
+                                 "share": round(share, 3), "speakers_before": detected}
+            collapsed = False
+            if own_voice and own_voice["status"] == "collapsed":
+                collapsed = self.db.collapse_to_single_speaker(meeting_id, name="Ich", diarization=diarization)
+                if collapsed:
+                    diarization["own_voice"] = own_voice
+                    labels = {}
+                    segments = self.db.get_segments(meeting_id)
+            elif own_voice:
+                diarization["own_voice"] = own_voice
             # Äußerungen verlieren überlappende Turns und können Pausen einschließen.
             # Die Zuordnung braucht deshalb die echten Sprecherzeiten, mit identischen Labels.
             speaker_turns = [{"start": turn.start, "end": turn.end,
                               "speaker": labels.get(turn.speaker, f"unmapped:{turn.speaker}")} for turn in turns]
-            automatic = names_from_activity(speaker_turns, current["meta"].get("speaker_activity", [])) if turns else {}
+            automatic = {} if collapsed else (
+                names_from_activity(speaker_turns, current["meta"].get("speaker_activity", [])) if turns else {})
+            if own_voice and own_voice["status"] == "single" and own_voice.get("speaker") not in automatic:
+                automatic[own_voice["speaker"]] = "Ich"
             names = {segment["speaker"]: automatic.get(segment["speaker"], f"Sprecher {segment['speaker'][1:]}")
                      for segment in segments}
             speakers = self.db.merge_speaker_names(meeting_id, names, diarization=diarization)
@@ -136,6 +168,20 @@ class Pipeline:
             self.db.update_meeting(meeting_id, meta={**current["meta"], "original_transcript_saved": True})
         else:
             speakers = meeting["speakers"]
+        # Assistent-Hook direkt nach dem fertigen Transkript (vor Korrektur/Zusammenfassung,
+        # damit die Antwort nicht auf die Zusammenfassung warten muss).
+        if isinstance(self.llm, LLM):
+            from . import jarvis
+            jarvis.maybe_run(self.db, meeting_id, self.llm, self.llm.s, self.media_dir.parent / "jarvis")
+        # Ziel („an wen gerichtet“) aus den ersten gesprochenen Wörtern erkennen,
+        # wenn keines per Dialog gesetzt wurde – z. B. „Kompass, …“ am Anfang.
+        current = self.db.get_meeting(meeting_id)
+        if not current["meta"].get("target"):
+            targets = load_targets(Path(self.media_dir).parent)
+            hit = detect_target(self.db.get_segments(meeting_id), targets)
+            if hit:
+                self.db.update_meeting(meeting_id, meta={**current["meta"], "target": hit,
+                                                          "target_source": "voice"})
         preferences = self.db.correction_settings()
         if preferences["enabled"] and isinstance(self.llm, LLM):
             texts, report = correct(self.db.get_segments(meeting_id, original=True), self.llm,
@@ -151,6 +197,13 @@ class Pipeline:
         if current["meta"].get("summary_speakers_changed"):
             fields["meta"] = {**current["meta"], "summary_speakers_changed": False}
         self.db.update_meeting(meeting_id, **fields)
+        # Klassifikation als eigener, wiederholbarer Schritt nach Abschluss (Issue #62;
+        # das Modell selbst kommt mit #61 – bis dahin Keyword-Heuristik bzw. eigener Classifier).
+        try:
+            label_set = resolve_label_set(Path(self.media_dir).parent, self.labels_file)
+            classify_meeting(self.db, meeting_id, self.classifier, label_set)
+        except Exception as e:  # noqa: BLE001 – Klassifikation darf die Pipeline nie stoppen
+            log.warning("Klassifikation fehlgeschlagen: %s", e)
         self._emit("meeting.completed", meeting_id)
 
     def _emit(self, event: str, meeting_id: int) -> None:
@@ -176,4 +229,5 @@ def meeting_payload(m: dict) -> dict:
                                     "speakers", "summary", "meta")}
     # Die rohe personenbezogene Beobachtungsreihe gehört nicht in externe Webhooks.
     payload["meta"] = {k: v for k, v in (m.get("meta") or {}).items() if k not in ("speaker_activity", "manual_speakers", "automatic_speakers", "speaker_correction")}
+    payload["labels"] = (m.get("meta") or {}).get("labels", [])
     return payload
