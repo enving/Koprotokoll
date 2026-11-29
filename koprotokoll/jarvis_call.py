@@ -8,6 +8,7 @@ from contextlib import closing
 from io import BytesIO
 import json
 import logging
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
@@ -50,6 +51,13 @@ def validate_audio(data: bytes) -> None:
 def event(kind: str, **values) -> str:
     payload = json.dumps({"type": kind, **values}, ensure_ascii=False)
     return f"data: {payload}\n\n"
+
+
+def speech_text(sentence: str) -> str:
+    """Markdown-Artefakte entfernen, bevor der Satz vorgelesen wird (Links, *, `, #, …)."""
+    cleaned = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", sentence)  # [Text](url) → Text
+    cleaned = re.sub(r"[*_`#>~\[\]()]", "", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def call_sentences(llm: LLM, message: str) -> Iterator[str]:
@@ -109,7 +117,7 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
                     if voice_failed:
                         continue
                     try:
-                        jarvis.tts_speech_stream(sentence, settings, audio_path)
+                        jarvis.tts_speech_stream(speech_text(sentence), settings, audio_path)
                         audio = audio_path.read_bytes()
                         if not audio:
                             raise ValueError("Leere Sprachausgabe")

@@ -9,10 +9,12 @@ const $ = (sel) => document.querySelector(sel);
 
 // Stimmaktivität: Pegel-Schwellen (RMS), abgestimmt auf Mikrofone mit automatischer
 // Verstärkung. Bewusst konservativ; fehlertolerant statt empfindlich.
+// endMs bewusst großzügig (2,2 s): Denkpausen dürfen eine Wortmeldung nicht abschneiden
+// (29.11.: Tristan wurde mitten im Satz abgeschnitten, weil er Luft holte).
 const VAD = {
   start: 0.013,       // Sprechbeginn: Pegel über …
-  startFrames: 3,     // … in aufeinanderfolgenden Blöcken
-  endMs: 1300,        // Sprechende: so lange Stille nach der letzten lauteren Block
+  startFrames: 2,     // … in aufeinanderfolgenden Blöcken
+  endMs: 2200,        // Sprechende: so lange Stille nach der letzten lauteren Block
   bargeFactor: 2.4,   // während Jarvis spricht: Schwelle = start × dieser Faktor
   bargeFrames: 5,
   preRollMs: 450,     // Audio vor dem erkannten Beginn mitnehmen

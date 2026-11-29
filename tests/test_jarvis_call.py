@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import wave
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,7 +12,7 @@ from fastapi.testclient import TestClient
 from koprotokoll import jarvis
 from koprotokoll.app import create_app
 from koprotokoll.config import Settings
-from koprotokoll.jarvis_call import CALL_HISTORY, MAX_AUDIO_BYTES, validate_audio
+from koprotokoll.jarvis_call import CALL_HISTORY, MAX_AUDIO_BYTES, speech_text, validate_audio
 from koprotokoll.summarize import LLM
 from test_koprotokoll import FakeTranscriber
 
@@ -44,6 +45,18 @@ def events(text):
 
 
 # ------------------------------------------------------------------ Eingabeprüfung
+def test_speech_text_strippt_markdown_fuer_die_stimme():
+    assert speech_text("Es ist **15:35 Uhr** (siehe [Quelle](x)).") == "Es ist 15:35 Uhr siehe Quelle."
+    assert speech_text("  a\n\n b  ") == "a b"
+
+
+def test_vad_pause_darf_denkpausen_nicht_abschneiden():
+    # 29.11.: Tristan wurde mitten im Satz abgeschnitten (Luft holen) — Pause bewusst lang.
+    import koprotokoll
+    js = (Path(koprotokoll.__file__).parent / "static" / "call.js").read_text()
+    assert "endMs: 2200" in js
+
+
 def test_validate_audio_nimmt_kurze_mono_aufnahmen():
     validate_audio(wav())
     validate_audio(wav(rate=48000, seconds=0.2))
@@ -113,7 +126,7 @@ def test_wortmeldung_liefert_frage_saetze_und_audio(tmp_path, monkeypatch):
     assert ev[0]["type"] == "question" and "Guten Morgen" in ev[0]["text"]
     assert [e["type"] for e in ev] == ["question", "text", "audio", "text", "audio", "done"]
     assert ev[1]["text"] == "Hallo Welt. "
-    assert base64.b64decode(ev[2]["b64"]) == b"AUDIO:Hallo Welt. "
+    assert base64.b64decode(ev[2]["b64"]) == b"AUDIO:Hallo Welt."  # TTS bekommt speech_text (ohne Leerzeichen am Ende)
     assert ev[3]["text"] == "Fertig."
 
 

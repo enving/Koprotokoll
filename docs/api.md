@@ -543,9 +543,12 @@ Pfad im System-Prompt. In der Oberfläche einstellbar auf der Anrufseite (Einste
 Startverzeichnis), gespeichert in `data/jarvis/settings.json` (Umgebungsvariable gewinnt).
 Damit liegen z. B. Kompass (Kontext) und agentic-os-digitalalchemisten (workdir) direkt auf dem Schirm.
 Als Harness eignet sich eine komplette Agent-Session, z. B.
-`KOPROTOKOLL_JARVIS_ANSWER_CMD='/Users/macenving/.local/bin/vibe -p --output text --max-turns 5 --time-limit 110'`
+`KOPROTOKOLL_JARVIS_ANSWER_CMD='/Users/macenving/.local/bin/vibe -p --output text --model glm-5-3-flash --max-turns 4 --time-limit 90 --auto-approve'`
 — Vibe liest die Nachricht auf stdin, arbeitet im workdir und kann damit Repos bearbeiten
-und T3-Threads anstoßen; bei Fehler/Timeout greift der LLM-Fallback.
+und T3-Threads anstoßen (schnelles Modell, damit die Antwort nicht zu lange auf sich warten
+lässt); bei Fehler/Timeout greift der LLM-Fallback. Vor dem Vorlesen wird Markdown aus der
+Antwort entfernt (`speech_text`), und die Sprechpause im Browser ist bewusst lang (2,2 s),
+damit Denkpausen eine Wortmeldung nicht abschneiden.
 
 **Gesprächmitschnitt:** Jede beantwortete Wortmeldung wird unter `data/jarvis/calls/<zeitstempel>.json`
 abgelegt (`question`, `answer`, `ts`) und ist lesbar über `GET /api/jarvis/calls` (Liste, max. 50)
