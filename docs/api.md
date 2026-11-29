@@ -33,7 +33,7 @@ curl -H "Authorization: Bearer $KEY" -o aufnahme.wav "http://localhost:8000/api/
 | Bots | `POST/GET /api/bots`, `GET/DELETE /api/bots/{id}` |
 | Webhooks | `GET/POST /api/webhooks`, `DELETE /api/webhooks/{id}`, `POST /api/webhooks/{id}/test` |
 | Transkription (OpenAI-kompatibel) | `POST /v1/audio/transcriptions` |
-| Assistent-Hook („Jarvis“) | `GET /api/jarvis`, `GET /api/jarvis/latest`, `POST /api/jarvis/run/{id}`, `GET /api/jarvis/audio/latest`, `GET /api/jarvis/audio/{id}`, `GET /api/jarvis/stream/{id}` (SSE) |
+| Assistent-Hook („Jarvis“) | `GET /api/jarvis`, `GET /api/jarvis/latest`, `POST /api/jarvis/run/{id}`, `GET /api/jarvis/audio/latest`, `GET /api/jarvis/audio/{id}`, `GET /api/jarvis/stream/{id}` (SSE), `GET/POST /api/jarvis/call` (Browser-Anruf) |
 | Schlüssel | `GET/POST /api/keys`, `DELETE /api/keys/{id}`, `GET /api/tokens` (Schlüssel prüfen) |
 | Google | `GET/DELETE /api/integrations/google`, `PUT …/client`, `GET …/connect`, `PATCH …/settings`, `POST …/sync` |
 | Kalender-Quellen | `GET/POST /api/calendars`, `GET /api/calendars/presets`, `PATCH/DELETE /api/calendars/{id}`, `GET/POST /api/calendars/{id}/test`, `POST /api/calendars/sync` |
@@ -515,6 +515,28 @@ HTTP-Streaming) und abschließend `done` (mit dem kompletten Job: `answer`, `aud
 Verbinden schon fertig, kommt sofort ein `done`-Event mit dem gespeicherten Ergebnis.
 Beispiel-Client: `curl -N -H "Authorization: Bearer $KEY"
 http://localhost:8000/api/jarvis/stream/93`.
+
+**Anruf im Browser** (`GET/POST /api/jarvis/call`): Die Seite `/anruf.html` ist ein
+Sprachgespräch ohne neue Meetings. Der Browser erkennt die Sprechpausen, schickt jede
+Wortmeldung als kurzes Mono-WAV (16 Bit, bis 30 s) an `POST /api/jarvis/call`
+(Formularfelder: `file`, `history` als JSON mit den letzten Wortmeldungen
+`[{"question": "…", "answer": "…"}]`, maximal 6) und spielt die Antwort satzweise ab,
+während sie entsteht. Wer Jarvis ins Wort fällt, stoppt die Wiedergabe. Die Antwort kommt
+als SSE-Ereignisstrom: `question` (erkannte Frage, Feld `text`), `text` (Antwortsatz,
+Feld `text`), `audio` (WAV des Satzes, base64, Feld `b64`), `warning` (TTS gerade nicht
+erreichbar — Text bleibt lesbar), `error` (deutsche Meldung ohne Details) und `done`.
+`GET /api/jarvis/call` prüft vorab die Bereitschaft: `{"ready": true}` oder 503/403 mit
+dem Grund (Jarvis aus, keine Stimme eingerichtet, externe Übertragung nicht bestätigt).
+Voraussetzungen wie beim Assistent-Hook: `KOPROTOKOLL_JARVIS=1`, Stimme
+(`KOPROTOKOLL_JARVIS_VOICE_ID` oder `KOPROTOKOLL_JARVIS_REF_AUDIO`) und Antwort-Konfiguration
+(LLM oder `KOPROTOKOLL_JARVIS_ANSWER_CMD`). Der API-Schlüssel wird einmalig in der Seite
+abgelegt (Browser-Speicher, gleicher Ablageort wie die Haupt-Oberfläche).
+
+Start vom iPhone: `python scripts/create_iphone_call_shortcut.py --call-url
+https://<mac>.ts.net:8444/anruf.html --output Jarvis-anrufen.shortcut` — der Kurzbefehl
+öffnet nur die Anrufseite (keine Zugangsdaten in der Datei). In die Kurzbefehle-App
+importiert, synchronisiert er über iCloud auf das iPhone. Im Kurzbefehl läuft nichts
+empfindlich: Sprechen, Sprachausgabe und Unterbrechen macht die Seite selbst.
 
 Rückweg aufs iPhone: `python scripts/create_iphone_play_shortcut.py --endpoint
 https://<mac>.ts.net:8444/api/jarvis/audio/latest --output Jarvis-Antwort-abspielen.shortcut`

@@ -1,0 +1,190 @@
+"""Browser-Anruf: /api/jarvis/call — Wortmeldung als WAV, Antwort als Ereignisstrom."""
+
+import base64
+import io
+import json
+import wave
+
+import pytest
+from fastapi.testclient import TestClient
+
+from koprotokoll import jarvis
+from koprotokoll.app import create_app
+from koprotokoll.config import Settings
+from koprotokoll.jarvis_call import CALL_HISTORY, MAX_AUDIO_BYTES, validate_audio
+from koprotokoll.summarize import LLM
+from test_koprotokoll import FakeTranscriber
+
+
+def wav(rate=16000, seconds=1, channels=1, width=2):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(width)
+        w.setframerate(rate)
+        w.writeframes(b"\x00\x00" * int(rate * seconds))
+    return buf.getvalue()
+
+
+def make_client(tmp_path, **settings):
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True,
+                 jarvis_ref_audio=str(tmp_path / "stimme.wav"),
+                 jarvis_answer_cmd="printf 'Hallo Welt. Fertig.'",
+                 **settings)
+    return TestClient(create_app(s, transcriber=FakeTranscriber(), llm=LLM(s), background=False))
+
+
+def events(text):
+    out = []
+    for block in text.split("\n\n"):
+        for line in block.strip().split("\n"):
+            if line.startswith("data: "):
+                out.append(json.loads(line[6:]))
+    return out
+
+
+# ------------------------------------------------------------------ Eingabeprüfung
+def test_validate_audio_nimmt_kurze_mono_aufnahmen():
+    validate_audio(wav())
+    validate_audio(wav(rate=48000, seconds=0.2))
+    validate_audio(wav(seconds=30))  # Obergrenze aus der Fehlermeldung
+
+
+@pytest.mark.parametrize("data,match", [
+    (b"kein wav", "Mono-WAV"),
+    (wav(channels=2), "Mono-WAV"),
+    (wav(width=1), "Mono-WAV"),
+    (wav(rate=4000), "Mono-WAV"),
+    (wav(seconds=31), "Mono-WAV"),
+    (wav(rate=16000, seconds=0), "Mono-WAV"),
+])
+def test_validate_audio_lehnt_ungueltige_aufnahmen_ab(data, match):
+    with pytest.raises(ValueError, match=match):
+        validate_audio(data)
+
+
+def test_verlauf_maximal_sechs_wortmeldungen():
+    turn = {"question": "Frage?", "answer": "Antwort."}
+    CALL_HISTORY.validate_json(json.dumps([turn] * 6))
+    with pytest.raises(Exception):
+        CALL_HISTORY.validate_json(json.dumps([turn] * 7))
+    with pytest.raises(Exception):
+        CALL_HISTORY.validate_json(json.dumps([{"question": "", "answer": "x"}]))
+
+
+# ------------------------------------------------------------------ Bereitschaft
+def test_status_meldet_anrufmodus(tmp_path):
+    client = make_client(tmp_path)
+    assert client.get("/api/status").json()["jarvis_call"] is True
+
+
+def test_bereitschaft_ohne_stimme_und_antwortwerk(tmp_path):
+    s = Settings(data_dir=tmp_path, jarvis_enabled=False)
+    client = TestClient(create_app(s, transcriber=FakeTranscriber(), llm=LLM(s), background=False))
+    r = client.get("/api/jarvis/call")
+    assert r.status_code == 503 and "deaktiviert" in r.json()["detail"]
+
+
+def test_bereitschaft_ohne_stimme(tmp_path):
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True, jarvis_answer_cmd="printf 'ok.'")
+    client = TestClient(create_app(s, transcriber=FakeTranscriber(), llm=LLM(s), background=False))
+    r = client.get("/api/jarvis/call")
+    assert r.status_code == 503 and "Stimme" in r.json()["detail"]
+
+
+def test_bereitschaft_mit_konfiguration(tmp_path):
+    client = make_client(tmp_path)
+    assert client.get("/api/jarvis/call").json() == {"ready": True}
+
+
+# ------------------------------------------------------------------ Antwortstrom
+def test_wortmeldung_liefert_frage_saetze_und_audio(tmp_path, monkeypatch):
+    def fake_tts(text, settings, out_path, append=False, on_chunk=None):
+        out_path.write_bytes(("AUDIO:" + text).encode())
+        return out_path
+
+    monkeypatch.setattr(jarvis, "tts_speech_stream", fake_tts)
+    with make_client(tmp_path) as client:
+        r = client.post("/api/jarvis/call",
+                        files={"file": ("meldung.wav", wav(), "audio/wav")},
+                        data={"history": "[]"})
+    assert r.status_code == 200
+    ev = events(r.text)
+    assert ev[0]["type"] == "question" and "Guten Morgen" in ev[0]["text"]
+    assert [e["type"] for e in ev] == ["question", "text", "audio", "text", "audio", "done"]
+    assert ev[1]["text"] == "Hallo Welt. "
+    assert base64.b64decode(ev[2]["b64"]) == b"AUDIO:Hallo Welt. "
+    assert ev[3]["text"] == "Fertig."
+
+
+def test_verlauf_geht_in_die_frage_ein(tmp_path, monkeypatch):
+    # „cat“ gibt die übergebene Nachricht zurück: so ist der Verlauf in der Antwort sichtbar.
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True,
+                 jarvis_ref_audio=str(tmp_path / "stimme.wav"),
+                 jarvis_answer_cmd="cat")
+    monkeypatch.setattr(jarvis, "tts_speech_stream",
+                        lambda text, settings, out_path, append=False, on_chunk=None: out_path.write_bytes(b"x"))
+    with TestClient(create_app(s, transcriber=FakeTranscriber(), llm=LLM(s), background=False)) as client:
+        r = client.post("/api/jarvis/call",
+                        files={"file": ("meldung.wav", wav(), "audio/wav")},
+                        data={"history": json.dumps([{"question": "Wie wird das Wetter?",
+                                                      "answer": "Sonnig."}])})
+    ev = events(r.text)
+    texts = "".join(e.get("text", "") for e in ev)
+    assert "Du: Wie wird das Wetter?" in texts
+    assert "Jarvis: Sonnig." in texts
+    assert "Aktuelle Frage:" in texts
+
+
+def test_sprachausfall_laesst_textantwort_lesbar(tmp_path, monkeypatch):
+    def kaputt_tts(text, settings, out_path, append=False, on_chunk=None):
+        raise RuntimeError("TTS weg")
+
+    monkeypatch.setattr(jarvis, "tts_speech_stream", kaputt_tts)
+    with make_client(tmp_path) as client:
+        r = client.post("/api/jarvis/call",
+                        files={"file": ("meldung.wav", wav(), "audio/wav")},
+                        data={"history": "[]"})
+    ev = events(r.text)
+    # Nach dem ersten Sprachfehler folgen weitere Sätze ohne erneute Warnung.
+    assert [e["type"] for e in ev] == ["question", "text", "warning", "text", "done"]
+    assert ev[3]["text"] == "Fertig."
+    assert "nicht erreichbar" in ev[2]["message"]
+
+
+def test_unerwarteter_fehler_nennt_keine_details(tmp_path, monkeypatch):
+    monkeypatch.setattr("koprotokoll.jarvis_call.transcribe_upload",
+                        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("passwort123")))
+    with make_client(tmp_path) as client:
+        r = client.post("/api/jarvis/call",
+                        files={"file": ("meldung.wav", wav(), "audio/wav")},
+                        data={"history": "[]"})
+    assert r.status_code == 200
+    ev = events(r.text)
+    assert ev[-1]["type"] == "error"
+    assert "passwort123" not in r.text
+
+
+# ------------------------------------------------------------------ Fehlerwege
+def test_ungueltiger_verlauf_wird_abgelehnt(tmp_path):
+    with make_client(tmp_path) as client:
+        r = client.post("/api/jarvis/call",
+                        files={"file": ("meldung.wav", wav(), "audio/wav")},
+                        data={"history": "nonsense"})
+    assert r.status_code == 400
+
+
+def test_kein_wav_wird_abgelehnt(tmp_path):
+    with make_client(tmp_path) as client:
+        r = client.post("/api/jarvis/call",
+                        files={"file": ("meldung.bin", b"murks", "application/octet-stream")},
+                        data={"history": "[]"})
+    assert r.status_code == 400 and "Mono-WAV" in r.json()["detail"]
+
+
+def test_zu_grosse_aufnahme_wird_abgelehnt(tmp_path):
+    with make_client(tmp_path) as client:
+        r = client.post("/api/jarvis/call",
+                        files={"file": ("meldung.wav", b"x" * (MAX_AUDIO_BYTES + 1), "audio/wav")},
+                        data={"history": "[]"})
+    assert r.status_code == 413

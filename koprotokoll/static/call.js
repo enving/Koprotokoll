@@ -1,0 +1,292 @@
+// Jarvis anrufen: Sprachgespräch im Browser gegen /api/jarvis/call.
+// Der Browser erkennt Sprechpausen (Stimmaktivität), schickt jede Wortmeldung als
+// kurzes Mono-WAV und spielt die Antwort satzweise ab, während sie entsteht.
+// Redest du dazwischen, stoppt die Wiedergabe (Barge-in).
+"use strict";
+
+const KEY_STORE = "koprotokoll_api_key"; // gleicher Ablageort wie die Haupt-App
+const $ = (sel) => document.querySelector(sel);
+
+// Stimmaktivität: Pegel-Schwellen (RMS), abgestimmt auf Mikrofone mit automatischer
+// Verstärkung. Bewusst konservativ; fehlertolerant statt empfindlich.
+const VAD = {
+  start: 0.013,       // Sprechbeginn: Pegel über …
+  startFrames: 3,     // … in aufeinanderfolgenden Blöcken
+  endMs: 1300,        // Sprechende: so lange Stille nach der letzten lauteren Block
+  bargeFactor: 2.4,   // während Jarvis spricht: Schwelle = start × dieser Faktor
+  bargeFrames: 5,
+  preRollMs: 450,     // Audio vor dem erkannten Beginn mitnehmen
+  maxTurnMs: 29000,   // harter Abschnitt vor der Servergrenze (30 s WAV)
+};
+
+const transcript = $("#transcript");
+const statusEl = $("#call-status");
+const callBtn = $("#btn-call");
+const keyCard = $("#key-card");
+
+let audioCtx = null;          // ein Kontext für Mikrofon und Wiedergabe
+let micStream = null;
+let processor = null;         // ScriptProcessor: breiteste Safari-Unterstützung, läuft im Takt der Blöcke
+let state = "off";             // off | listen | capture | think | speak
+let ring = [];                 // Vorlauf-Puffer (Float32-Blöcke vor Sprechbeginn)
+let segment = [];              // aktueller Wortmelde-Puffer
+let loudRun = 0;               // Blöcke in Folge über der Start-Schwelle
+let quietSince = 0;            // Zeitstempel des letzten lauteren Blocks
+let turnStarted = 0;
+let speakAbort = null;         // AbortController des laufenden Antwortstroms
+let sources = [];              // laufende Wiedergaben (für Barge-in)
+let history = [];              // letzte Wortmeldungen für Rückfragen
+let wakeLock = null;
+let ready = false;
+
+function apiKey() { try { return localStorage.getItem(KEY_STORE) || ""; } catch { return ""; } }
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {});
+  if (apiKey()) headers.Authorization = `Bearer ${apiKey()}`;
+  return fetch(path, Object.assign({}, opts, { headers }));
+}
+
+function say(role, text, who) {
+  const el = document.createElement("div");
+  el.className = `turn ${role}`;
+  el.innerHTML = `<div class="who"></div>`;
+  el.firstChild.textContent = who;
+  const body = document.createElement("span");
+  body.textContent = text;
+  el.appendChild(body);
+  transcript.appendChild(el);
+  transcript.scrollTop = transcript.scrollHeight;
+  return body;
+}
+
+function notice(text, alert = false) {
+  const el = document.createElement("div");
+  el.className = "notice";
+  if (alert) el.setAttribute("role", "alert");
+  el.textContent = text;
+  transcript.appendChild(el);
+  transcript.scrollTop = transcript.scrollHeight;
+}
+
+function setStatus(text) { statusEl.textContent = text; }
+
+// ---------------------------------------------------------------- Bereitschaft & Schlüssel
+async function checkReady() {
+  setStatus("Verbinde …");
+  try {
+    const res = await api("/api/jarvis/call");
+    if (res.status === 401) { ready = false; callBtn.disabled = true; askKey(); return; }
+    if (res.ok) { ready = true; keyCard.hidden = true; callBtn.disabled = false; setStatus("Bereit"); return; }
+    const data = await res.json().catch(() => ({}));
+    setStatus("Nicht bereit");
+    notice(data.detail || `Server antwortet mit ${res.status}.`, true);
+    return;
+  } catch { setStatus("Offline"); }
+  ready = false;
+  callBtn.disabled = true;
+}
+
+function askKey() {
+  keyCard.hidden = false;
+  setStatus("API-Schlüssel nötig");
+}
+
+$("#key-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const value = $("#key-input").value.trim();
+  if (!value) return;
+  try { localStorage.setItem(KEY_STORE, value); } catch { /* Speicher voll: nur für diese Sitzung */ }
+  checkReady();
+});
+
+// ---------------------------------------------------------------- WAV (Mono, 16 Bit)
+function encodeWav(blocks, sampleRate) {
+  const frames = blocks.reduce((n, b) => n + b.length, 0);
+  const buffer = new ArrayBuffer(44 + frames * 2);
+  const view = new DataView(buffer);
+  const write = (offset, text) => { for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i)); };
+  write(0, "RIFF"); view.setUint32(4, 36 + frames * 2, true); write(8, "WAVE");
+  write(12, "fmt "); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true); view.setUint16(34, 16, true); write(36, "data"); view.setUint32(40, frames * 2, true);
+  let offset = 44;
+  for (const block of blocks) {
+    for (let i = 0; i < block.length; i++) {
+      const s = Math.max(-1, Math.min(1, block[i]));
+      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      offset += 2;
+    }
+  }
+  return new Uint8Array(buffer);
+}
+
+// ---------------------------------------------------------------- Stimmaktivität
+function rms(block) {
+  let sum = 0;
+  for (let i = 0; i < block.length; i++) sum += block[i] * block[i];
+  return Math.sqrt(sum / block.length);
+}
+
+function onAudio(block) {
+  const level = rms(block);
+  const now = performance.now();
+  ring.push(block);
+  const keep = Math.ceil(VAD.preRollMs / (block.length / audioCtx.sampleRate * 1000));
+  while (ring.length > keep + 1) ring.shift();
+
+  if (state === "listen") {
+    loudRun = level >= VAD.start ? loudRun + 1 : 0;
+    if (loudRun >= VAD.startFrames) startCapture(now);
+  } else if (state === "speak") {
+    // Barge-in: deutlich lauter und anhaltend, sonst stoppt jedes Echo die Antwort.
+    loudRun = level >= VAD.start * VAD.bargeFactor ? loudRun + 1 : 0;
+    if (loudRun >= VAD.bargeFrames) { stopSpeaking(true); startCapture(now); }
+  } else if (state === "capture") {
+    segment.push(block);
+    if (level >= VAD.start) quietSince = now;
+    if (now - quietSince >= VAD.endMs || now - turnStarted >= VAD.maxTurnMs) finishTurn();
+  }
+}
+
+function startCapture(now) {
+  state = "capture";
+  segment = ring.slice();
+  turnStarted = now;
+  quietSince = now;
+  loudRun = 0;
+  setStatus("Hört zu …");
+  callBtn.classList.add("listening");
+}
+
+async function finishTurn() {
+  const blocks = segment;
+  state = "think";
+  segment = [];
+  ring = [];
+  loudRun = 0;
+  setStatus("Überlegt …");
+  const wav = encodeWav(blocks, audioCtx.sampleRate);
+  await answerTurn(wav);
+}
+
+// ---------------------------------------------------------------- Antwortstrom
+function stopSpeaking(bargeIn) {
+  if (speakAbort) speakAbort.abort();
+  speakAbort = null;
+  for (const src of sources) { try { src.stop(); } catch { /* schon zu Ende */ } }
+  sources = [];
+  if (bargeIn) setStatus("Hört zu …");
+}
+
+async function playSentence(b64) {
+  const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const audio = await audioCtx.decodeAudioData(bytes.buffer);
+  return new Promise((resolve) => {
+    const src = audioCtx.createBufferSource();
+    src.buffer = audio;
+    src.onended = resolve;
+    src.connect(audioCtx.destination);
+    sources.push(src);
+    src.start();
+  });
+}
+
+async function answerTurn(wav) {
+  const form = new FormData();
+  form.append("file", new Blob([wav], { type: "audio/wav" }), "meldung.wav");
+  form.append("history", JSON.stringify(history.slice(-6)));
+  speakAbort = new AbortController();
+  let question = null, answerEl = null;
+  try {
+    const res = await api("/api/jarvis/call", { method: "POST", body: form, signal: speakAbort.signal });
+    if (res.status === 401) { state = "listen"; askKey(); return; }
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.detail || `Server antwortet mit ${res.status}.`);
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let cut;
+      while ((cut = buffer.indexOf("\n\n")) >= 0) {
+        const chunkEvent = buffer.slice(0, cut);
+        buffer = buffer.slice(cut + 2);
+        const line = chunkEvent.split("\n").find((l) => l.startsWith("data:"));
+        if (!line) continue;
+        const ev = JSON.parse(line.slice(5).trim());
+        if (ev.type === "question") { question = ev.text; say("user", ev.text, "Du"); }
+        else if (ev.type === "text") {
+          if (!answerEl) { answerEl = say("jarvis", "", "Jarvis"); state = "speak"; setStatus("Spricht …"); }
+          answerEl.textContent += ev.text;
+          transcript.scrollTop = transcript.scrollHeight;
+        } else if (ev.type === "audio") { await playSentence(ev.b64); }
+        else if (ev.type === "warning") notice(ev.message);
+        else if (ev.type === "error") throw new Error(ev.message);
+      }
+    }
+    if (question && answerEl) history.push({ question, answer: answerEl.textContent });
+    history = history.slice(-6);
+  } catch (err) {
+    if (err.name === "AbortError") return; // Barge-in oder Auflegen
+    notice(err.message || "Jarvis konnte diese Wortmeldung nicht beantworten.", true);
+  } finally {
+    state = "listen";
+    callBtn.classList.remove("listening");
+    setStatus(ready ? "Bereit — sprich einfach" : "Bereit");
+  }
+}
+
+// ---------------------------------------------------------------- Start & Stopp
+async function startCall() {
+  micStream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+  });
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  await audioCtx.resume();
+  const source = audioCtx.createMediaStreamSource(micStream);
+  processor = audioCtx.createScriptProcessor(4096, 1, 1);
+  const mute = audioCtx.createGain(); // Safari verlangt ein Ziel: stumm statt Mikrofon-Throughback
+  mute.gain.value = 0;
+  source.connect(processor);
+  processor.connect(mute);
+  mute.connect(audioCtx.destination);
+  processor.onaudioprocess = (e) => onAudio(new Float32Array(e.inputBuffer.getChannelData(0)));
+  ring = []; segment = []; history = [];
+  state = "listen";
+  callBtn.innerHTML = '<span class="call-dot" aria-hidden="true">●</span>Auflegen';
+  callBtn.classList.remove("primary");
+  setStatus("Bereit — sprich einfach");
+  try { wakeLock = await navigator.wakeLock?.request("screen"); } catch { /* Nur Komfort */ }
+}
+
+function endCall() {
+  stopSpeaking(false);
+  state = "off";
+  if (processor) processor.onaudioprocess = null;
+  processor?.disconnect();
+  processor = null;
+  micStream?.getTracks().forEach((t) => t.stop());
+  micStream = null;
+  audioCtx?.close().catch(() => {});
+  audioCtx = null;
+  wakeLock?.release?.().catch(() => {});
+  wakeLock = null;
+  callBtn.innerHTML = '<span class="call-dot" aria-hidden="true">●</span>Gespräch starten';
+  callBtn.classList.add("primary");
+  callBtn.classList.remove("listening");
+  setStatus("Beendet");
+}
+
+callBtn.addEventListener("click", async () => {
+  if (state === "off") {
+    try { await startCall(); }
+    catch (err) { notice(`Mikrofon nicht verfügbar: ${err.message || err}`, true); }
+  } else endCall();
+});
+
+checkReady();

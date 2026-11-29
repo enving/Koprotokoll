@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from . import auth
 from . import cli_llm
@@ -31,7 +31,7 @@ from .bot.platforms import SUPPORTED, detect_platform, find_meeting_url, link_hi
 from .caldav_source import CalDavCalendarSource, CalDavError, normalize_server_url
 from .calendar_source import CalendarEvent
 from .capture import HardwareRecorder
-from .config import CALDAV_PRESETS, Settings
+from .config import CALDAV_PRESETS, Settings, external_llm
 from .db import Database
 from .labels import LabelSet, LabelSetError, resolve_label_set
 from .classify import Classifier, KeywordClassifier, classify_meeting
@@ -697,8 +697,48 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             "asr_model": transcription_info(transcriber, default_mode)["model"],
             "asr": transcription_info(transcriber, default_mode),
             "diarization": diarizer is not None,
+            "jarvis_call": s.jarvis_enabled,
             "llm": llm.status() if isinstance(llm, LLM) else {"available": llm.available(), "model": s.llm_model, "url": s.llm_base_url},
         }
+
+    def call_model() -> LLM:
+        if not s.jarvis_enabled:
+            raise HTTPException(503, "Jarvis ist deaktiviert (KOPROTOKOLL_JARVIS=0).")
+        if not (s.jarvis_voice_id or s.jarvis_ref_audio):
+            raise HTTPException(503, "Für Jarvis ist noch keine Stimme eingerichtet.")
+        if not isinstance(llm, LLM) or not (s.llm_enabled or s.jarvis_answer_cmd):
+            raise HTTPException(503, "Für Jarvis ist noch keine Antwort-Konfiguration eingerichtet.")
+        source = llm.snapshot()
+        if external_llm(source.s.llm_base_url) and not source.s.llm_external_confirmed:
+            raise HTTPException(403, "Bitte bestätige zuerst in Koprotokoll die Übertragung an den Sprachdienst.")
+        return source
+
+    @api.get("/api/jarvis/call", tags=["jarvis"])
+    def jarvis_call_status():
+        """Prüfen, ob auf diesem Server ein Browsergespräch möglich ist."""
+        call_model()
+        return {"ready": True}
+
+    @api.post("/api/jarvis/call", tags=["jarvis"])
+    def jarvis_call(file: UploadFile = File(...), history: str = Form("[]", max_length=24000)):
+        """Eine Wortmeldung beantworten. Die Antwort kommt satzweise als Ereignisstrom."""
+        from .jarvis_call import CALL_HISTORY, MAX_AUDIO_BYTES, call_events, validate_audio
+
+        source = call_model()
+        data = file.file.read(MAX_AUDIO_BYTES + 1)
+        if len(data) > MAX_AUDIO_BYTES:
+            raise HTTPException(413, "Die Aufnahme ist zu groß. Sprich in kürzeren Abschnitten.")
+        try:
+            conversation = CALL_HISTORY.validate_json(history)
+        except ValidationError as exc:
+            raise HTTPException(400, "Ungültiger Gesprächsverlauf.") from exc
+        try:
+            validate_audio(data)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return StreamingResponse(call_events(data, select_transcriber(default_mode), source, conversation),
+                                 media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
     @api.get("/api/jarvis", tags=["jarvis"])
     def jarvis_jobs():
