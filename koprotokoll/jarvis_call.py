@@ -26,6 +26,8 @@ from .transcriptions import transcribe_upload
 
 log = logging.getLogger(__name__)
 MAX_AUDIO_BYTES = 6 * 1024 * 1024
+# Gesprochenes Lebenszeichen direkt nach der Frage (siehe call_events).
+ACK_TEXT = "Einen Moment, ich schaue mir das an."
 
 
 class Exchange(BaseModel):
@@ -119,6 +121,20 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
             yield event("error", message="Ich habe keine Sprache erkannt. Sprich noch einmal.")
             return
         yield event("question", text=question)
+        # Sofortiges Lebenszeichen, während die Antwort rechnet (LLM/Harness dauert Sekunden
+        # bis über eine Minute) — sonst wirkt der Anruf tot. 29.11.: Tristan wartete ~1 min
+        # ohne jede Rückmeldung. Ack als eigener Event, landet nicht im Antwort-Verlauf.
+        yield event("ack", text=ACK_TEXT)
+        try:
+            ack_path = tmp_root / f"ack-{uuid.uuid4().hex[:8]}.wav"
+            jarvis.tts_speech_stream(ACK_TEXT, settings, ack_path)
+            condition_wav(ack_path)
+            ack_audio = ack_path.read_bytes()
+            ack_path.unlink(missing_ok=True)
+            if ack_audio:
+                yield event("audio", b64=base64.b64encode(ack_audio).decode("ascii"))
+        except Exception:  # noqa: BLE001 – Ack ist best effort, die Antwort zählt
+            log.warning("Jarvis-Anruf: Ack-Sprachausgabe fehlgeschlagen")
         conversation = "\n".join(f"Du: {turn.question}\nJarvis: {turn.answer}" for turn in history)
         user_text = f"{conversation}\n\nAktuelle Frage: {question}" if conversation else question
         context = (jarvis.build_context(settings.jarvis_context_cmd, settings.jarvis_timeout)

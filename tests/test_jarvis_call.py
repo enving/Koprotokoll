@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from koprotokoll import jarvis
 from koprotokoll.app import create_app
 from koprotokoll.config import Settings
-from koprotokoll.jarvis_call import CALL_HISTORY, MAX_AUDIO_BYTES, call_sentences, speech_text, validate_audio
+from koprotokoll.jarvis_call import ACK_TEXT, CALL_HISTORY, MAX_AUDIO_BYTES, call_sentences, speech_text, validate_audio
 from koprotokoll.summarize import LLM
 from test_koprotokoll import FakeTranscriber
 
@@ -55,6 +55,17 @@ def test_vad_pause_darf_denkpausen_nicht_abschneiden():
     import koprotokoll
     js = (Path(koprotokoll.__file__).parent / "static" / "call.js").read_text()
     assert "endMs: 2200" in js
+
+
+def test_barge_in_und_sofort_ack_im_client_verankert():
+    # 29.11.: Unterbrechen während Antwort/Wartezeit funktionierte nicht — das finally in
+    # answerTurn überschrieb den capture-State des Barge-in; außerdem gab es kein Lebenszeichen
+    # vor der ersten Antwort (bis zu ~1 min Stille).
+    import koprotokoll
+    js = (Path(koprotokoll.__file__).parent / "static" / "call.js").read_text()
+    assert 'state === "think"' in js      # Reden in der Wartephase startet sofort eine Aufnahme
+    assert 'ev.type === "ack"' in js       # Ack-Event wird als Jarvis-Blase angezeigt
+    assert 'state !== "capture"' in js     # finally überschreibt Barge-in-capture nicht mehr
 
 
 def test_condition_wav_macht_leise_stimme_lauter(tmp_path):
@@ -164,10 +175,13 @@ def test_wortmeldung_liefert_frage_saetze_und_audio(tmp_path, monkeypatch):
     assert r.status_code == 200
     ev = events(r.text)
     assert ev[0]["type"] == "question" and "Guten Morgen" in ev[0]["text"]
-    assert [e["type"] for e in ev] == ["question", "text", "audio", "text", "audio", "done"]
-    assert ev[1]["text"] == "Hallo Welt. "
-    assert base64.b64decode(ev[2]["b64"]) == b"AUDIO:Hallo Welt."  # TTS bekommt speech_text (ohne Leerzeichen am Ende)
-    assert ev[3]["text"] == "Fertig."
+    # Sofortiges Lebenszeichen direkt nach der Frage, dann erst die Antwort-Sätze.
+    assert [e["type"] for e in ev] == ["question", "ack", "audio", "text", "audio", "text", "audio", "done"]
+    assert ev[1]["text"] == ACK_TEXT
+    assert base64.b64decode(ev[2]["b64"]) == ("AUDIO:" + ACK_TEXT).encode()
+    assert ev[3]["text"] == "Hallo Welt. "
+    assert base64.b64decode(ev[4]["b64"]) == b"AUDIO:Hallo Welt."  # TTS bekommt speech_text (ohne Leerzeichen am Ende)
+    assert ev[5]["text"] == "Fertig."
 
 
 def test_verlauf_geht_in_die_frage_ein(tmp_path, monkeypatch):
@@ -200,9 +214,10 @@ def test_sprachausfall_laesst_textantwort_lesbar(tmp_path, monkeypatch):
                         data={"history": "[]"})
     ev = events(r.text)
     # Nach dem ersten Sprachfehler folgen weitere Sätze ohne erneute Warnung.
-    assert [e["type"] for e in ev] == ["question", "text", "warning", "text", "done"]
-    assert ev[3]["text"] == "Fertig."
-    assert "nicht erreichbar" in ev[2]["message"]
+    # Ack-Event kommt trotzdem (nur ohne Audio, TTS ist kaputt).
+    assert [e["type"] for e in ev] == ["question", "ack", "text", "warning", "text", "done"]
+    assert ev[4]["text"] == "Fertig."
+    assert "nicht erreichbar" in ev[3]["message"]
 
 
 def test_unerwarteter_fehler_nennt_keine_details(tmp_path, monkeypatch):

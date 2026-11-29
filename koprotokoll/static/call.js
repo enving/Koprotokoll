@@ -178,6 +178,11 @@ function onAudio(block) {
   if (state === "listen") {
     loudRun = level >= VAD.start ? loudRun + 1 : 0;
     if (loudRun >= VAD.startFrames) startCapture(now);
+  } else if (state === "think") {
+    // Wartet auf die Antwort: Reden unterbricht den laufenden Request und startet sofort
+    // eine neue Aufnahme (sonst gehen Wortmeldungen in der Wartezeit verloren).
+    loudRun = level >= VAD.start ? loudRun + 1 : 0;
+    if (loudRun >= VAD.startFrames) { stopSpeaking(true); startCapture(now); }
   } else if (state === "speak") {
     // Barge-in: deutlich lauter und anhaltend, sonst stoppt jedes Echo die Antwort.
     loudRun = level >= VAD.start * VAD.bargeFactor ? loudRun + 1 : 0;
@@ -269,6 +274,11 @@ async function answerTurn(wav) {
         if (!line) continue;
         const ev = JSON.parse(line.slice(5).trim());
         if (ev.type === "question") { question = ev.text; say("user", ev.text, "Du"); }
+        else if (ev.type === "ack") {
+          // Sofortiges Lebenszeichen ("Einen Moment …") — eigene Blase, landet nicht im Verlauf.
+          say("jarvis", cleanText(ev.text), "Jarvis");
+          state = "speak"; setStatus("Spricht …");
+        }
         else if (ev.type === "text") {
           if (!answerEl) { answerEl = say("jarvis", "", "Jarvis"); state = "speak"; setStatus("Spricht …"); }
           answerEl.textContent += cleanText(ev.text);
@@ -287,9 +297,13 @@ async function answerTurn(wav) {
     if (err.name === "AbortError") return; // Barge-in oder Auflegen
     notice(err.message || "Jarvis konnte diese Wortmeldung nicht beantworten.", true);
   } finally {
-    state = "listen";
-    callBtn.classList.remove("listening");
-    setStatus(ready ? "Bereit — sprich einfach" : "Bereit");
+    // Barge-in hat inzwischen state="capture" gesetzt — das darf nicht überschrieben werden,
+    // sonst wird die unterbrechende Wortmeldung verworfen (29.11.: Unterbrechen ging nicht).
+    if (state !== "capture") {
+      state = "listen";
+      callBtn.classList.remove("listening");
+      setStatus(ready ? "Bereit — sprich einfach" : "Bereit");
+    }
   }
 }
 
