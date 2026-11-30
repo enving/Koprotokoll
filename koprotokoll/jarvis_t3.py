@@ -99,7 +99,8 @@ def delegate(settings, tasks: list[str]) -> list[dict]:
     started = []
     for task in tasks:
         out = run_t3(settings, ["start", "--json", project_arg(settings), "-"], stdin=task)
-        thread = (out or {}).get("thread") or {}
+        # start antwortet flach {"threadId": …}, show verschachtelt unter "thread"
+        thread = (out or {}).get("thread") or out or {}
         entry = {"id": thread.get("threadId") or "", "link": thread.get("link") or "",
                  "title": (thread.get("title") or task.splitlines()[0])[:80],
                  "task": task, "started": round(time.time(), 3),

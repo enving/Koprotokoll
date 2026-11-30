@@ -40,7 +40,8 @@ def test_delegate_startet_einen_thread_pro_auftrag(tmp_path, monkeypatch):
 
         class R:
             returncode = 0
-            stdout = json.dumps({"thread": {"threadId": f"id-{len(calls)}", "title": input[:20]}})
+            # echtes Format von t3 thread start --json: flach, ohne "thread"-Objekt
+            stdout = json.dumps({"threadId": f"id-{len(calls)}", "runId": "run:1"})
         return R()
 
     monkeypatch.setattr(jarvis_t3.subprocess, "run", fake_run)
