@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import urllib.parse
 import urllib.request
 
@@ -92,6 +93,64 @@ def jarvis_auftrag_status(task_id: str) -> dict:
     """Status und Ergebnis eines Auftrags aus jarvis_auftrag (status: running, completed,
     failed, cancelled, error; result enthält den Abschlusstext)."""
     return _call("GET", f"/api/jarvis/task/{task_id}")
+
+
+def _t3(args: list[str]) -> object:
+    """`t3 thread …` headless ausführen (Binary via KOPROTOKOLL_T3_BIN, Default `t3`).
+
+    Damit kann ein externer Agent (z. B. Mistral Voice Agent) laufende T3-Threads sehen
+    und offene Nutzerfragen beantworten — `t3 thread send` gibt die Antwort als nächsten
+    Turn des Threads weiter (Exit 2 von --wait heißt „wartet auf Antwort“).
+    """
+    binary = os.environ.get("KOPROTOKOLL_T3_BIN", "t3")
+    cwd = os.environ.get("KOPROTOKOLL_JARVIS_WORKDIR") or None
+    try:
+        result = subprocess.run([binary, "thread", *args], capture_output=True, text=True,
+                                timeout=60, cwd=cwd)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        return result.stdout.strip() or None
+
+
+@server.tool()
+def jarvis_threads(nur_offene_fragen: bool = True) -> list[dict]:
+    """T3-Threads auf dem Mac. Default: nur laufende Threads mit offenen Nutzerfragen
+    (pendingRequestCount > 0) — dort wartet ein Agent auf eine Antwort. Felder: threadId,
+    title, status, link, pendingRequestCount."""
+    out = _t3(["list", "--json"])
+    threads = out if isinstance(out, list) else []
+    result = []
+    for t in threads:
+        if not isinstance(t, dict):
+            continue
+        if t.get("status") != "running" and nur_offene_fragen:
+            continue
+        pending = t.get("pendingRequestCount")
+        if pending is None and t.get("status") == "running":
+            # list --json kann das Feld auslassen — show liefert es zuverlässig.
+            detail = _t3(["show", "--json", str(t.get("threadId"))])
+            thread = (detail or {}).get("thread") if isinstance(detail, dict) else None
+            pending = (thread or {}).get("pendingRequestCount", 0)
+        pending = int(pending or 0)
+        if nur_offene_fragen and pending <= 0:
+            continue
+        result.append({k: t.get(k) for k in
+                       ("threadId", "title", "status", "link")} | {"pendingRequestCount": pending})
+    return result
+
+
+@server.tool()
+def jarvis_thread_antwort(thread_id: str, antwort: str) -> dict:
+    """Beantwortet die offene Frage in einem T3-Thread (headless `t3 thread send`):
+    die Antwort geht als nächster Turn an den wartenden Agenten."""
+    out = _t3(["send", "--json", thread_id, antwort])
+    return {"threadId": thread_id, "gesendet": out is not None,
+            "antwort": antwort[:500], "rohausgabe": str(out)[:300] if out else None}
 
 
 def main(http: bool = False, port: int = 8001) -> None:

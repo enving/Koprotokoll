@@ -48,7 +48,58 @@ def test_voice_tools_sind_registriert():
 
     tools = anyio.run(mcp_server.server.list_tools)
     names = {t.name for t in tools}
-    assert {"jarvis_auftrag", "jarvis_auftrag_status"} <= names
+    assert {"jarvis_auftrag", "jarvis_auftrag_status",
+            "jarvis_threads", "jarvis_thread_antwort"} <= names
+
+
+def test_jarvis_threads_filtert_offene_fragen(monkeypatch):
+    import json as jsonlib
+
+    class FakeRun:
+        returncode = 0
+        stdout = jsonlib.dumps([
+            {"threadId": "t1", "title": "wartet", "status": "running", "link": "l1",
+             "pendingRequestCount": 1},
+            {"threadId": "t2", "title": "läuft, Feld fehlt im list", "status": "running",
+             "link": "l2"},  # pendingRequestCount fehlt → show wird nachgefragt
+            {"threadId": "t3", "title": "fertig", "status": "completed", "link": "l3",
+             "pendingRequestCount": 0},
+        ])
+
+    def fake_run(cmd, **kwargs):
+        if "show" in cmd:
+            pending = 0 if cmd[-1] == "t2" else 1
+
+            class ShowRun:
+                returncode = 0
+                stdout = jsonlib.dumps({"thread": {"pendingRequestCount": pending}})
+            return ShowRun()
+        return FakeRun()
+
+    monkeypatch.setattr("koprotokoll.mcp_server.subprocess.run", fake_run)
+    offen = mcp_server.jarvis_threads()
+    assert [t["threadId"] for t in offen] == ["t1"]  # t2 hat laut show 0 offene Fragen
+    assert offen[0]["pendingRequestCount"] == 1
+    alle = mcp_server.jarvis_threads(nur_offene_fragen=False)
+    assert [t["threadId"] for t in alle] == ["t1", "t2", "t3"]
+
+
+def test_jarvis_thread_antwort_sendet_an_t3(monkeypatch):
+    seen = []
+
+    class FakeRun:
+        returncode = 0
+        stdout = '{"ok": true}'
+
+    def fake_run(cmd, **kwargs):
+        seen.append(cmd)
+        return FakeRun()
+
+    monkeypatch.setattr("koprotokoll.mcp_server.subprocess.run", fake_run)
+    out = mcp_server.jarvis_thread_antwort("t1", "Nimm die neueste code.html.")
+    assert out["gesendet"] is True
+    assert seen[0][:2] == ["t3", "thread"] and seen[0][2:4] == ["send", "--json"]
+    assert seen[0][4] == "t1" and seen[0][5] == "Nimm die neueste code.html."
 
 
 def test_mcp_http_mount_mit_auth(tmp_path):
