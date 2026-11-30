@@ -105,7 +105,7 @@ def condition_wav(path: Path) -> None:
         log.warning("Jarvis-Anruf: Audio-Conditioning fehlgeschlagen, sende Original")
 
 
-def save_call_turn(path: Path, record: dict[str, float | str]) -> None:
+def save_call_turn(path: Path, record: dict[str, object]) -> None:
     """Die Wortmeldung atomar speichern, während die API die Datei lesen kann."""
     temporary = path.with_suffix(".tmp")
     try:
@@ -123,6 +123,9 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
                 history: list[Exchange]) -> Iterator[str]:
     settings = llm.s
     tmp_root = settings.data_dir / "tmp"
+    call_path: Path | None = None
+    record: dict[str, object] = {}
+    answer_text = ""
     try:
         words, _ = transcribe_upload(BytesIO(data), ".wav", transcriber, tmp_root)
         question = " ".join(word.text for word in words).strip()
@@ -160,11 +163,10 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
         with TemporaryDirectory(prefix="anruf-", dir=tmp_root) as tmp:
             audio_path = Path(tmp) / "antwort"
             voice_failed = False
-            answer_text = ""
             with closing(call_sentences(llm, message)) as sentences:
                 for sentence in sentences:
-                    yield event("text", text=sentence)
                     answer_text += sentence
+                    yield event("text", text=sentence)
                     if voice_failed:
                         continue
                     try:
@@ -184,7 +186,19 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
                 save_call_turn(call_path, record)
                 yield event("done")
             else:
+                log.warning("Jarvis-Anruf: leere Antwort, der Antwort-Stream lieferte keinen Text")
                 yield event("error", message="Jarvis hat keine Antwort geliefert.")
+    except GeneratorExit:
+        # Client-Abbruch (Auflegen, Barge-in, Seitenwechsel): Starlette beendet den Generator
+        # per GeneratorExit am Yield — ohne Handler bliebe der Abbruch im Log unsichtbar und
+        # der Mitschnitt unmarkiert (Befund Anruf 29.11., 22:03:07).
+        if call_path is not None:
+            if answer_text:
+                record["answer"] = answer_text
+            record["abgebrochen"] = True
+            save_call_turn(call_path, record)
+        log.info("Jarvis-Anruf: clientseitig abgebrochen (Teilantwort: %d Zeichen)", len(answer_text))
+        raise
     except Exception as exc:  # noqa: BLE001 – keine Providerdetails oder Inhalte an den Browser geben
         log.warning("Jarvis-Anruf fehlgeschlagen (%s)", type(exc).__name__)
         yield event("error", message="Jarvis konnte diese Frage nicht beantworten. Versuche es noch einmal.")

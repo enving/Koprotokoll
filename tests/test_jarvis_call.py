@@ -357,6 +357,57 @@ def test_transkript_bleibt_beim_abbruch_ohne_antwort_abrufbar(tmp_path):
         assert saved["answer"] == ""
 
 
+def test_client_abbruch_wird_geloggt_und_im_mitschnitt_markiert(tmp_path, monkeypatch, caplog):
+    # Leeres Antwort-Kommando → LLM-Pfad; Generator wird nach dem ersten Antwort-Satz
+    # geschlossen (clientseitiger Abbruch): Log-Eintrag + markierter Mitschnitt mit Teilantwort.
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True, jarvis_ref_audio=str(tmp_path / "stimme.wav"),
+                 jarvis_answer_cmd="", llm_enabled=True)
+
+    def fake_chat(llm, system, user):
+        yield "Erster Satz. "
+        yield "Zweiter Satz. "
+
+    def fake_tts(text, settings, out_path, append=False, on_chunk=None):
+        out_path.write_bytes(b"audio")
+
+    monkeypatch.setattr(jarvis, "chat_stream", fake_chat)
+    monkeypatch.setattr(jarvis, "tts_speech_stream", fake_tts)
+    monkeypatch.setattr("koprotokoll.jarvis_call.condition_wav", lambda _: None)
+    caplog.set_level("INFO")
+    with TestClient(create_app(s, transcriber=FakeTranscriber(), llm=LLM(s), background=False)) as client:
+        llm = LLM(client.app.state.settings)
+        with closing(call_events(wav(), FakeTranscriber(), llm, [])) as stream:
+            for raw in stream:
+                if events(raw)[0]["type"] == "text":
+                    break
+            stream.close()  # GeneratorExit am Yield, wie bei clientseitigem SSE-Abbruch
+        saved, = client.get("/api/jarvis/calls").json()["calls"]
+        detail = client.get(f"/api/jarvis/calls/{saved['name']}").json()
+    assert detail["answer"] == "Erster Satz. "
+    assert detail["abgebrochen"] is True
+    assert "clientseitig abgebrochen" in caplog.text
+
+
+def test_leere_llm_antwort_wird_geloggt(tmp_path, monkeypatch, caplog):
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True, jarvis_ref_audio=str(tmp_path / "stimme.wav"),
+                 jarvis_answer_cmd="", llm_enabled=True)
+    def leerer_chat(llm, system, user):
+        yield from ()
+
+    monkeypatch.setattr(jarvis, "chat_stream", leerer_chat)
+    monkeypatch.setattr(jarvis, "tts_speech_stream",
+                        lambda text, settings, out_path, append=False, on_chunk=None: out_path.write_bytes(b"x"))
+    with TestClient(create_app(s, transcriber=FakeTranscriber(), llm=LLM(s), background=False)) as client:
+        r = client.post("/api/jarvis/call",
+                        files={"file": ("meldung.wav", wav(), "audio/wav")},
+                        data={"history": "[]"})
+        saved, = client.get("/api/jarvis/calls").json()["calls"]
+    ev = events(r.text)
+    assert ev[-1]["type"] == "error"
+    assert saved["answer"] == ""
+    assert "leere Antwort" in caplog.text
+
+
 def test_fehlgeschlagenes_antwortkommando_wird_angesagt_und_protokolliert(
     tmp_path, monkeypatch, caplog,
 ):
