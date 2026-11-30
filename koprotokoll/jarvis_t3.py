@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import re
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -21,6 +23,12 @@ log = logging.getLogger(__name__)
 MAX_TASKS = 5
 STATE_FILE = "t3-threads.json"
 TERMINAL_STATES = ("completed", "failed", "cancelled", "error")
+
+DEFAULT_PROJECT_ROOTS = (
+    "~/Documents/Dev",
+    "~/Documents/Dev/werkzeuge",
+    "~/Documents/Dev/Repositories",
+)
 
 TURN_SYSTEM = """Du steuerst ein Telefongespräch. Entscheide, welcher Schritt tatsächlich nötig ist.
 Deine JSON-Ausgabe steuert die Software. Lies zuerst den Verlauf und löse Bezüge auf.
@@ -155,12 +163,65 @@ def project_arg(settings) -> str:
     return settings.jarvis_t3_project or settings.jarvis_workdir or "."
 
 
-def run_t3(settings, args: list[str], stdin: str = "") -> dict | None:
+def project_roots() -> list[Path]:
+    """Wurzelverzeichnisse, in denen nach T3-Projekten gesucht wird (eine Ebene tief)."""
+    raw = os.environ.get("KOPROTOKOLL_JARVIS_PROJECT_ROOTS", "")
+    roots = [Path(p).expanduser() for p in raw.split(os.pathsep) if p.strip()] if raw.strip() \
+        else [Path(p).expanduser() for p in DEFAULT_PROJECT_ROOTS]
+    return [r for r in roots if r.is_dir()]
+
+
+def known_projects() -> list[tuple[str, Path]]:
+    """Bekannte Projekte als (kleingeschriebener Name, Pfad) — Verzeichnisse unter den Roots."""
+    out: list[tuple[str, Path]] = []
+    for root in project_roots():
+        try:
+            for child in sorted(root.iterdir()):
+                if child.is_dir() and not child.name.startswith(("_", ".")):
+                    out.append((child.name.lower(), child))
+        except OSError:
+            continue
+    return out
+
+
+def _project_by_name(name: str) -> Path | None:
+    name = name.lower().strip()
+    for known, path in known_projects():
+        if known == name:
+            return path
+    return None
+
+
+def resolve_project(settings, project: str = "", task: str = "") -> str:
+    """T3-Projekt für einen Auftrag bestimmen.
+
+    Expliziter Name („kompass“) oder Pfad gewinnt; sonst wird der Projektname als Wort
+    im Auftragstext gesucht (erstes Vorkommen); ohne Treffer das konfigurierte Default.
+    """
+    if project:
+        if project.startswith(("/", "~", ".")) or Path(project).expanduser().is_dir():
+            return str(Path(project).expanduser())
+        hit = _project_by_name(project)
+        return str(hit) if hit else project
+    text = (task or "").lower()
+    best: tuple[int, Path] | None = None
+    for name, path in known_projects():
+        if len(name) < 3:
+            continue
+        m = re.search(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])", text)
+        if m and (best is None or m.start() < best[0]):
+            best = (m.start(), path)
+    if best:
+        return str(best[1])
+    return project_arg(settings)
+
+
+def run_t3(settings, args: list[str], stdin: str = "", timeout: float = 45) -> dict | None:
     """t3 thread <args> ausführen und die JSON-Antwort liefern; Fehler → None (geloggt)."""
     cmd = [settings.jarvis_t3_bin, "thread", *args]
     try:
         result = subprocess.run(cmd, input=stdin, capture_output=True, text=True,
-                                timeout=45, cwd=settings.jarvis_workdir or None)
+                                timeout=timeout, cwd=settings.jarvis_workdir or None)
     except (OSError, subprocess.SubprocessError) as exc:
         log.warning("jarvis-t3: t3-Aufruf fehlgeschlagen (%s)", type(exc).__name__)
         return None

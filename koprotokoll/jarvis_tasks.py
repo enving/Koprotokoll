@@ -113,10 +113,16 @@ def _start_vibe(settings, entry: dict, project: str) -> None:
 
 
 def start_task(settings, task: str, engine: str = "t3", project: str = "") -> dict:
-    """Auftrag an eine Engine übergeben; liefert den Zustandseintrag (sofort)."""
+    """Auftrag an eine Engine übergeben; liefert den Zustandseintrag (sofort).
+
+    project: Name („kompass“) oder Pfad des T3-Projekts; leer → wird aus dem
+    Auftragstext erraten (Projektname als Wort), sonst das konfigurierte Default.
+    """
     if engine not in ENGINES:
         raise ValueError(f"Unbekannte Engine: {engine!r} (erlaubt: {', '.join(ENGINES)})")
+    project = jarvis_t3.resolve_project(settings, project, task)
     entry = _new_entry(task, engine)
+    entry["project"] = project
     if engine == "t3":
         _start_t3(settings, entry, project)
     else:

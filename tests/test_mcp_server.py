@@ -124,3 +124,23 @@ def test_mcp_http_mount_mit_auth(tmp_path):
         r2 = client.post("/mcp/", content=jsonlib.dumps(init),
                          headers={**headers, "X-Forwarded-For": "203.0.113.9"})
         assert r2.status_code == 401
+
+
+def test_jarvis_thread_antwort_meldet_offene_frage(monkeypatch):
+    import json as jsonlib
+
+    class FakeRun:
+        def __init__(self, payload):
+            self.returncode = 0
+            self.stdout = jsonlib.dumps(payload)
+
+    def fake_run(cmd, **kwargs):
+        if "show" in cmd:
+            return FakeRun({"thread": {"status": "waiting", "pendingRequestCount": 1}})
+        return FakeRun({"ok": True})
+
+    monkeypatch.setattr("koprotokoll.mcp_server.subprocess.run", fake_run)
+    out = mcp_server.jarvis_thread_antwort("t1", "Nimm die neueste code.html.")
+    assert out["gesendet"] is True
+    assert out["status"] == "waiting" and out["pendingRequestCount"] == 1
+    assert "T3-UI" in out["hinweis"]

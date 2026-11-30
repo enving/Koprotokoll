@@ -81,7 +81,8 @@ def send_bot(meeting_url: str, title: str = "") -> dict:
 def jarvis_auftrag(task: str, engine: str = "t3", project: str = "") -> dict:
     """Arbeitsauftrag an Tristans Mac: startet sofort einen T3-Thread (engine "t3", Default)
     oder einen headless Vibe-CLI-Lauf (engine "vibe") und gibt die Auftrags-ID zurück.
-    project ist ein optionales Arbeitsverzeichnis. Ergebnis später mit jarvis_auftrag_status abholen."""
+    project: T3-Projekt als Name (z. B. "kompass", "koprotokoll") oder Pfad — bei leer wird
+    der Projektname aus dem Auftragstext erraten. Ergebnis später mit jarvis_auftrag_status abholen."""
     body = {"task": task, "engine": engine}
     if project:
         body["project"] = project
@@ -95,18 +96,19 @@ def jarvis_auftrag_status(task_id: str) -> dict:
     return _call("GET", f"/api/jarvis/task/{task_id}")
 
 
-def _t3(args: list[str]) -> object:
+def _t3(args: list[str], timeout: float = 60) -> object:
     """`t3 thread …` headless ausführen (Binary via KOPROTOKOLL_T3_BIN, Default `t3`).
 
     Damit kann ein externer Agent (z. B. Mistral Voice Agent) laufende T3-Threads sehen
-    und offene Nutzerfragen beantworten — `t3 thread send` gibt die Antwort als nächsten
-    Turn des Threads weiter (Exit 2 von --wait heißt „wartet auf Antwort“).
+    und Nachrichten senden — `t3 thread send` gibt die Nachricht als nächsten Turn des
+    Threads weiter (Exit 2 von --wait heißt „wartet auf Antwort“). Offene Nutzerfragen
+    (pendingRequestCount > 0) beantwortet `send` nicht; die bleiben im T3-UI offen.
     """
     binary = os.environ.get("KOPROTOKOLL_T3_BIN", "t3")
     cwd = os.environ.get("KOPROTOKOLL_JARVIS_WORKDIR") or None
     try:
         result = subprocess.run([binary, "thread", *args], capture_output=True, text=True,
-                                timeout=60, cwd=cwd)
+                                timeout=timeout, cwd=cwd)
     except (OSError, subprocess.SubprocessError):
         return None
     if result.returncode != 0:
@@ -146,11 +148,24 @@ def jarvis_threads(nur_offene_fragen: bool = True) -> list[dict]:
 
 @server.tool()
 def jarvis_thread_antwort(thread_id: str, antwort: str) -> dict:
-    """Beantwortet die offene Frage in einem T3-Thread (headless `t3 thread send`):
-    die Antwort geht als nächster Turn an den wartenden Agenten."""
-    out = _t3(["send", "--json", thread_id, antwort])
-    return {"threadId": thread_id, "gesendet": out is not None,
-            "antwort": antwort[:500], "rohausgabe": str(out)[:300] if out else None}
+    """Antwort an einen T3-Thread (headless `t3 thread send`): die Antwort geht als
+    nächster Turn an den Agenten. Hat der Thread eine offene Nutzerfrage
+    (pendingRequestCount > 0), wird die Antwort NICHT direkt zugestellt — die Frage
+    muss im T3-UI-Eingabefeld beantwortet werden; die Antwort bleibt als nächster Turn
+    in der Warteschlange. Liefert deshalb Status und pendingRequestCount zurück."""
+    out = _t3(["send", "--json", thread_id, antwort], timeout=20)
+    status = None
+    pending = None
+    detail = _t3(["show", "--json", thread_id], timeout=15)
+    if isinstance(detail, dict) and isinstance(detail.get("thread"), dict):
+        status = detail["thread"].get("status")
+        pending = detail["thread"].get("pendingRequestCount")
+    result = {"threadId": thread_id, "gesendet": out is not None,
+              "antwort": antwort[:500], "status": status, "pendingRequestCount": pending}
+    if isinstance(pending, int) and pending > 0:
+        result["hinweis"] = ("Thread wartet auf eine Nutzerfrage im T3-UI — dort im "
+                             "Eingabefeld beantworten; die gesendete Antwort läuft danach als nächster Turn.")
+    return result
 
 
 def main(http: bool = False, port: int = 8001) -> None:

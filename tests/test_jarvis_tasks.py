@@ -130,3 +130,66 @@ def test_post_von_fremder_webseite_wird_abgelehnt(tmp_path):
         r = client.post("/api/jarvis/task", json={"task": "x"},
                         headers={"Origin": "https://evil.example"})
         assert r.status_code == 403
+
+
+# ------------------------------------------------------- Projektauswahl
+def _dev_root(tmp_path, monkeypatch, *names):
+    root = tmp_path / "dev"
+    for n in names:
+        (root / n).mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("KOPROTOKOLL_JARVIS_PROJECT_ROOTS", str(root))
+    return root
+
+
+def test_start_task_errät_projekt_aus_text(tmp_path, monkeypatch):
+    root = _dev_root(tmp_path, monkeypatch, "kompass", "kanal")
+    seen = {}
+
+    def fake_run_t3(settings, args, stdin="", timeout=45):
+        if args[0] == "start":
+            seen["project"] = args[2]
+            return fake_run_t3_start()
+        return None
+
+    monkeypatch.setattr(jarvis_t3, "run_t3", fake_run_t3)
+    s = Settings(data_dir=tmp_path / "data", jarvis_enabled=True)
+    entry = jarvis_tasks.start_task(s, "Trage das ins Kompass ein.", engine="t3")
+    assert seen["project"] == str(root / "kompass")
+    assert entry["project"] == str(root / "kompass")
+
+
+def test_start_task_projektname_trennt_kompass_von_kompass_code(tmp_path, monkeypatch):
+    root = _dev_root(tmp_path, monkeypatch, "kompass", "kompass-code")
+    seen = {}
+
+    def fake_run_t3(settings, args, stdin="", timeout=45):
+        if args[0] == "start":
+            seen["project"] = args[2]
+            return fake_run_t3_start()
+        return None
+
+    monkeypatch.setattr(jarvis_t3, "run_t3", fake_run_t3)
+    s = Settings(data_dir=tmp_path / "data", jarvis_enabled=True)
+    jarvis_tasks.start_task(s, "Schau im kompass-code nach.", engine="t3")
+    assert seen["project"] == str(root / "kompass-code")
+
+
+def test_start_task_projekt_per_name_oder_pfad(tmp_path, monkeypatch):
+    root = _dev_root(tmp_path, monkeypatch, "kompass")
+    seen = {}
+
+    def fake_run_t3(settings, args, stdin="", timeout=45):
+        if args[0] == "start":
+            seen["project"] = args[2]
+            return fake_run_t3_start()
+        return None
+
+    monkeypatch.setattr(jarvis_t3, "run_t3", fake_run_t3)
+    s = Settings(data_dir=tmp_path / "data", jarvis_enabled=True, jarvis_workdir=str(tmp_path))
+    jarvis_tasks.start_task(s, "irgendein auftrag", engine="t3", project="KOMPASS")
+    assert seen["project"] == str(root / "kompass")
+    jarvis_tasks.start_task(s, "irgendein auftrag", engine="t3", project="/tmp/woanders")
+    assert seen["project"] == "/tmp/woanders"
+    # kein Treffer im Text → Default (workdir)
+    jarvis_tasks.start_task(s, "irgendein auftrag ohne projektbezug", engine="t3")
+    assert seen["project"] == str(tmp_path)

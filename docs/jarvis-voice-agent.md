@@ -53,8 +53,25 @@ Die beiden Jarvis-Tools (in `koprotokoll/mcp_server.py`):
 
 | Tool | Macht |
 |---|---|
-| `jarvis_auftrag(task, engine="t3"\|"vibe", project="")` | POST `/api/jarvis/task` → sofort `{"id", "status": "running", …}` |
+| `jarvis_auftrag(task, engine="t3"\|"vibe", project="")` | POST `/api/jarvis/task` → sofort `{"id", "status": "running", …}`; `project` als Name („kompass“) oder Pfad, bei leer wird der Projektname aus dem Auftragstext erraten |
 | `jarvis_auftrag_status(task_id)` | GET `/api/jarvis/task/{id}` → `status` + `result` |
+| `jarvis_threads(nur_offene_fragen=True)` | T3-Threads auf dem Mac; Default nur laufende mit offenen Nutzerfragen (`pendingRequestCount > 0`) — dort wartet ein Agent auf Antwort |
+| `jarvis_thread_antwort(thread_id, antwort)` | Headless `t3 thread send --json`; Antwort geht als nächster Turn ein. Offene Nutzerfrage (`pendingRequestCount > 0` in der Antwort) wird dadurch NICHT zugestellt — die muss im T3-UI-Eingabefeld beantwortet werden |
+
+Projektauswahl (30.11., Tristan: „immer im selben Projekt gelandet“): `start_task` löst
+`project` über `jarvis_t3.resolve_project` auf — expliziter Name/Pfad gewinnt, sonst
+Worttreffer eines bekannten Projektnamens (Verzeichnisse unter `~/Documents/Dev`,
+`werkzeuge`, `Repositories`; konfigurierbar via `KOPROTOKOLL_JARVIS_PROJECT_ROOTS`)
+im Auftragstext, sonst das konfigurierte Default. „kompass-code“ matcht nicht „kompass“.
+
+Thread-Tools und offene Fragen: `jarvis_threads` zeigt Threads mit `pendingRequestCount > 0`.
+Per Sprache kann der Voice-Agent eine solche Frage nicht im T3-UI beantworten —
+`jarvis_thread_antwort` reicht die Antwort nur als nächsten Turn ein (Blockade bleibt bestehen,
+siehe Screenshot „User Input needed“). Deshalb meldet das Tool jetzt `status`/`pendingRequestCount`/
+`hinweis` zurück, und der Agent (v3) weist Tristan an, die Frage im T3-UI zu beantworten.
+Verifiziert live 30.11.: `call_tool jarvis_threads` über den Mistral-Connector lieferte die
+Threads. Agent „Jarvis (lokal)“ ist auf v3 (Projekt-Parameter, T3-UI-Hinweis, Schreibweisen
+Enwing/Hannes).
 
 **Voice-Agent anlegen** (Studio oder `client.audio.agents.create`):
 
@@ -96,7 +113,7 @@ festen Hostnamen im benannten Tunnel (z. B. `*.holladiewaldfee.party`) auf Port 
 
 | Engine | Was passiert | Config |
 |---|---|---|
-| `t3` (Default) | `t3 thread start --json <projekt> -` pro Auftrag, eigener Zustand in `data/jarvis/voice-tasks.json` | `KOPROTOKOLL_JARVIS_T3_BIN` (default `t3`, z. B. `~/.t3/bin/t3`), Projekt: `project` im Body oder `KOPROTOKOLL_JARVIS_T3_PROJECT`/`KOPROTOKOLL_JARVIS_WORKDIR` |
+| `t3` (Default) | `t3 thread start --json <projekt> -` pro Auftrag, eigener Zustand in `data/jarvis/voice-tasks.json`; Projekt per Name/Pfad oder Textrate (s. oben) | `KOPROTOKOLL_JARVIS_T3_BIN` (default `t3`, z. B. `~/.t3/bin/t3`), Projekt: `project` im Body, `KOPROTOKOLL_JARVIS_PROJECT_ROOTS`, sonst `KOPROTOKOLL_JARVIS_T3_PROJECT`/`KOPROTOKOLL_JARVIS_WORKDIR` |
 | `vibe` | `vibe -p <task> --output json --output-dir data/jarvis/vibe-runs/<id> --workdir <projekt> --auto-approve --max-turns 40` | `KOPROTOKOLL_JARVIS_VIBE_BIN` (default `vibe`) |
 
 `--auto-approve` ist nötig, weil niemand am Terminal sitzt; der Auftrag kommt über den
