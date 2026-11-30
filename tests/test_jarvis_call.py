@@ -113,6 +113,24 @@ def test_anruf_hat_warteschlange_statt_abbruch_in_denkphase():
     assert "Warteschlange" in js                # Status zeigt die Warteschlange an
     assert "function vadStart()" in js          # 30.11. AirPods: Schwelle relativ zum Ruhepegel
     assert "noiseAvg" in js                     # sonst ging bei AirPods-Pegel kein POST mehr raus
+    assert "noiseSuppression: false" in js      # WebKit-NS verdirbt AirPods-Aufnahmen (ASR-Murks)
+
+
+def test_anruf_speichert_aufnahme_wav_und_loggt_format(tmp_path, monkeypatch, caplog):
+    # 30.11.: Aufnahme wird lokal mitgespeichert und Format/Pegel geloggt — Diagnose, warum
+    # die Anruf-Transkription (AirPods) schlechter ist als die Kurzbefehl-Aufnahme.
+    import logging
+
+    monkeypatch.setattr(jarvis, "tts_speech_stream",
+                        lambda text, settings, out_path, append=False, on_chunk=None: out_path.write_bytes(b"x"))
+    caplog.set_level(logging.INFO)
+    with make_client(tmp_path) as client:
+        client.post("/api/jarvis/call",
+                    files={"file": ("meldung.wav", wav(), "audio/wav")}, data={"history": "[]"})
+        saved, = client.get("/api/jarvis/calls").json()["calls"]
+    wav_file = tmp_path / "jarvis" / "calls" / (saved["name"].rsplit(".", 1)[0] + ".wav")
+    assert wav_file.exists() and wav_file.read_bytes() == wav()
+    assert "Aufnahme 16000 Hz, 1 Kanal, 1.0 s" in caplog.text
 
 
 def test_zwei_anrufe_gleichzeitig_laufen_parallel(tmp_path, monkeypatch):

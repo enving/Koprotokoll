@@ -395,7 +395,10 @@ async function answerTurn(wav) {
 
 // ---------------------------------------------------------------- Start & Stopp
 async function setupMic() {
-  const base = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  // noiseSuppression AUS: 30.11. mit AirPods lieferte WebKit-Processing (NS+AGC) so
+  // verrauschte Aufnahmen, dass die ASR nur noch Murks lieferte („Abbiamo“ statt Deutsch);
+  // die native Kurzbefehl-Aufnahme ohne WebKit-Processing klingt sauber. AGC bleibt.
+  const base = { echoCancellation: true, noiseSuppression: false, autoGainControl: true };
   try {
     // 48 kHz anfordern: bessere ASR-Qualität als eine vom Gerät herunterskalierte Rate
     // (30.11.: Transkription im Anruf schlechter als über den Kurzbefehl). Safari wirft

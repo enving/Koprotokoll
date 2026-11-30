@@ -138,6 +138,25 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
         call_path = settings.data_dir / "jarvis" / "calls" / name
         record = {"ts": round(now, 3), "question": question, "answer": ""}
         save_call_turn(call_path, record)
+        # Aufnahme mitspeichern (lokal, gitignored) + Format/Pegel loggen: Diagnose AirPods
+        # (30.11.: Transkription aus dem Anruf deutlich schlechter als über Kurzbefehl).
+        try:
+            call_path.with_suffix(".wav").write_bytes(data)
+        except OSError:
+            pass
+        try:
+            with wave.open(BytesIO(data), "rb") as w:
+                rate, ch, frames = w.getframerate(), w.getnchannels(), w.getnframes()
+                raw = w.readframes(frames)
+            import array
+            samples = array.array("h")
+            samples.frombytes(raw)
+            step = max(1, len(samples) // 4000)
+            rms = (sum(s * s for s in samples[::step]) / max(1, len(samples[::step]))) ** 0.5 / 32768
+            log.info("Jarvis-Anruf: Aufnahme %d Hz, %d Kanal, %.1f s, Pegel %.4f",
+                     rate, ch, frames / rate, rms)
+        except (wave.Error, EOFError):
+            pass
         yield event("question", text=question)
         # Sofortiges Lebenszeichen, während die Antwort rechnet (LLM/Harness dauert Sekunden
         # bis über eine Minute) — sonst wirkt der Anruf tot. 29.11.: Tristan wartete ~1 min
