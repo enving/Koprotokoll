@@ -552,8 +552,15 @@ Der API-Schlüssel wird einmalig in der Seite
 abgelegt (Browser-Speicher, gleicher Ablageort wie die Haupt-Oberfläche). Nach erfolgreicher
 Schlüsselprüfung und beim Öffnen der Einstellungen lädt die Anrufseite den gespeicherten Pfad.
 
-**Kontext und Startverzeichnis im Anruf:** Wie beim Meeting-Hook bekommt Jarvis auch im
-Anruf den Kontext aus `KOPROTOKOLL_JARVIS_CONTEXT_CMD` (z. B. `kompass`) in den Prompt.
+**Kontext und Startverzeichnis im Anruf.** Im direkten Modellbetrieb entscheidet Jarvis anhand
+der aktuellen Wortmeldung und des Gesprächsverlaufs, ob er den konfigurierten Wissensstand
+(`KOPROTOKOLL_JARVIS_CONTEXT_CMD`) braucht. Bei aktivierter T3-Delegation ordnet dasselbe Modell
+auch Arbeitsaufträge ein. Vor dem Start prüft ein zweiter Modellaufruf, ob die Person die
+Handlung beauftragt hat und der Gegenstand aus dem Gespräch hervorgeht. Eine kurze Gesprächsantwort kann es im selben Aufruf liefern. Bei unklarem Bezug kann Jarvis eine Rückfrage stellen. Eine gesprochene
+Übergabebestätigung setzt eine von T3 zurückgegebene Thread-ID voraus. Wer nur ein lokales
+Antwortkommando verwendet, erhält weiterhin den konfigurierten Kontext.
+Wenn der Modellstream ohne Text endet, versucht Jarvis die Textgenerierung einmal erneut.
+Ein konfiguriertes Arbeitskommando läuft pro Wortmeldung höchstens einmal.
 Das Startverzeichnis (`KOPROTOKOLL_JARVIS_WORKDIR`) gilt für das lokale Antwort-Kommando.
 Die Anrufseite speichert es unter „Einstellungen“ in `data/jarvis/settings.json`.
 Die Umgebungsvariable hat Vorrang. Das Kommando braucht eigene Werkzeuge und Berechtigungen
@@ -566,7 +573,12 @@ damit Denkpausen eine Wortmeldung nicht abschneiden.
 **Gesprächsmitschnitt.** Jarvis speichert die Wortmeldung nach der Spracherkennung unter
 `data/jarvis/calls/`. Das Feld `answer` bleibt leer, bis ein vollständiger Antworttext vorliegt.
 Mit `GET /api/jarvis/calls` lassen sich die letzten 50 Einträge abrufen. `GET /api/jarvis/calls/{name}`
-liefert einen Eintrag mit `question`, `answer` und `ts`. Die Konfiguration steht unter
+liefert einen Eintrag mit `question`, `answer` und `ts`. Für den serverseitigen Gesprächsverlauf
+zählen nur Einträge mit derselben nichtleeren `session`. Ältere Clients können ihren bisherigen
+Verlauf im Feld `history` mitsenden. Neuere Mitschnitte vermerken unter `route` den Antwortweg
+(`answer`, `short_reply`, `clarify` oder `delegate`). Bei normalen Antworten gibt `knowledge_context` an,
+ob der Wissensabruf Text beigesteuert hat. Ein endgültig leerer Antwortstrom erhält
+`outcome: "empty_answer"`. Die Konfiguration steht unter
 `GET /api/jarvis/config`. Das Startverzeichnis setzt `POST /api/jarvis/settings`
 mit `{"workdir": "/pfad/zum/repo"}`.
 

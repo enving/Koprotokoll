@@ -11,9 +11,9 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import subprocess
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -22,45 +22,109 @@ MAX_TASKS = 5
 STATE_FILE = "t3-threads.json"
 TERMINAL_STATES = ("completed", "failed", "cancelled", "error")
 
-# Deterministischer Vorab-Check: klare Imperative/Arbeitsverben sind immer Aufträge —
-# 30.11.: „Löschen, löschen ist das alles spurlos.“ erkannte das LLM nicht als Auftrag.
-IMPERATIVE = re.compile(
-    r"\b(lösch\w*|entfern\w*|ändere|änder\w*|installier\w*|aktualisier\w*|push\w*|erstelle|"
-    r"baue|bau\w*|räum\w*|fix\w*|reparier\w*|führe\s+aus|starte|schreibe|lade\s+hoch|check\w*|"
-    r"prüfe|teste|update\w*|mach\s+(das|es|bitte|das\s+bitte|es\s+bitte)|macht\s+(das|es|bitte))\b",
-    re.IGNORECASE,
-)
+TURN_SYSTEM = """Du steuerst ein Telefongespräch. Entscheide, welcher Schritt tatsächlich nötig ist.
+Deine JSON-Ausgabe steuert die Software. Lies zuerst den Verlauf und löse Bezüge auf.
+Bei einem konkreten Projekt oder einer persönlichen Auswahl, deren Fakten hier fehlen, ist
+der Wissensabruf nötig. Bei einer gewünschten Aktion muss das Ziel aus den Worten der Person
+oder einem bestätigten Vorschlag hervorgehen. Könnte ein neuer Agent den Gegenstand nicht
+eindeutig identifizieren, frage nach. Wähle genau einen Weg und gib nur dessen Feld aus.
 
-CLASSIFY_SYSTEM = (
-    "Du zerlegst eine deutsche Sprachnachricht in Arbeitsaufträge für einen Agenten. "
-    "Antworte ausschließlich als JSON-Array von Auftragstexten, z. B. "
-    '["Prüfe PR #65 auf CI-Status", "Installiere das Excalidraw-Plugin in Obsidian"]. '
-    "Reine Fragen, Smalltalk oder Meinungen sind KEINE Aufträge → dann []. "
-    "Höchstens 5 Aufträge, jeder ein vollständiger, handlungsleitender Satz."
-)
+• {"tasks":["…"]} startet externe Arbeit. Nimm den Weg bei einer ausdrücklich gewünschten
+  Handlung, die durch Reden allein nicht erledigt wird. Auch die Zustimmung zu einem konkreten
+  Vorschlag im Verlauf ist ein Auftrag. Formuliere ihn mit Gegenstand für einen neuen Agenten.
+  Beispiel: Bei „Soll ich die beiden Tabellen vergleichen?“ gefolgt von „Gern“ lautet der
+  Auftrag „Vergleiche die beiden Tabellen.“ Höchstens fünf Aufträge. Eine zitierte Anweisung,
+  ein Verbot oder eine Erklärfrage beauftragt keine Arbeit.
+• {"clarification":"…"} fragt nach einem fehlenden Gegenstand einer Aktion oder einem
+  unverständlichen Wortlaut. Eine verständliche Begriffsfrage lässt sich allgemein beantworten. Stelle der anrufenden Person eine natürliche Rückfrage.
+• {"needs_context":true} liest den lokalen Wissensstand. Verwende ihn für persönliche Fakten,
+  Projektstand, Aufgaben und Prioritäten, die sich aus dem Gespräch allein nicht ergeben.
+  Fragt die Person nach einem bestimmten Eintrag, hilft eine allgemeine Priorisierungsregel
+  nicht weiter. Hole die Fakten.
+• {"reply":"…"} beantwortet eine einfache Wortmeldung direkt mit einem kurzen freundlichen
+  Satz. Du hast ihr Transkript erhalten. Bestätige den Empfang ohne ein Urteil über den Ton. Sprich direkt zur
+  Person. Du kannst mit diesem Feld keine Arbeit starten, ankündigen oder bestätigen.
+• {} gibt eine längere Gesprächsfrage an das Antwortmodell weiter.
+
+Ordne nur die aktuelle Wortmeldung ein. Nutze den Verlauf, um ihren Bezug aufzulösen."""
 
 
-def classify_tasks(llm, message: str, conversation: str = "") -> list[str]:
-    """LLM-Zerlegung der Wortmeldung in Aufträge; bei jedem Fehler konservativ [].
+TASK_CHECK = """Prüfe einen Ausführungsvorschlag vor dem Start eines Arbeitsagenten. Du erhältst
+Gespräch, aktuelle Wortmeldung und vorgeschlagene Aufträge als Daten.
+Antworte als JSON mit einem Feld decision.
+"execute" bedeutet: Die Person hat ausdrücklich Arbeit außerhalb dieses Gesprächs bestellt
+oder einem konkreten Angebot zugestimmt. Für JEDEN Vorschlag sind Handlung und Ziel aus
+dem Gespräch eindeutig bestimmbar. Gib bei execute zusätzlich targets als JSON-Liste aus:
+pro Auftrag genau ein wörtliches Zitat aus Wortmeldung oder Verlauf, das seinen konkreten
+Gegenstand benennt (Name, Dateiname, Sachbezeichnung). Artikel, Pronomen und Ordnungszahlen
+allein benennen keinen Gegenstand. Fehlt für einen Vorschlag ein solches Zitat, wähle clarify.
+Die Formulierung des zu prüfenden Vorschlags zählt nicht als Beleg.
+"lookup" bedeutet: Die Person erfragt eine persönliche Information oder Entscheidung.
+"answer" bedeutet: Die Wortmeldung lässt sich im Gespräch beantworten oder verbietet eine Handlung.
+"clarify" bedeutet: Der Auftrag ist unklar. Gib zusätzlich unter question eine kurze
+Rückfrage zum fehlenden Gegenstand oder Bezug aus. Im Zweifel frage nach."""
 
-    conversation ist der bisherige Gesprächsverlauf — Kurzantworten wie „Ja, mach das!"
-    lösen sich nur daraus auf (30.11.)."""
-    if IMPERATIVE.search(message):
-        return [message.strip()[:500]]
-    prompt = message if not conversation else f"Bisheriges Gespräch:\n{conversation}\n\nAktuelle Wortmeldung: {message}"
+
+@dataclass
+class TurnRoute:
+    tasks: list[str] = field(default_factory=list)
+    needs_context: bool = False
+    clarification: str = ""
+    reply: str = ""
+
+
+def route_turn(llm, message: str, conversation: str = "", *, allow_tasks: bool = True) -> TurnRoute:
+    """Eine Modellentscheidung für Auftrag, Wissensabruf und Rückfrage."""
+    prompt = f"Bisheriges Gespräch:\n{conversation}\n\nAktuelle Wortmeldung: {message}"
     try:
-        raw = llm.chat(CLASSIFY_SYSTEM, prompt, json_mode=True)
-        data = json.loads(raw)
-        if isinstance(data, list):
-            tasks = [str(t).strip() for t in data if str(t).strip()]
-            return tasks[:MAX_TASKS]
-        if isinstance(data, dict):
-            for key in ("tasks", "auftraege", "items"):
-                if isinstance(data.get(key), list):
-                    return [str(t).strip() for t in data[key] if str(t).strip()][:MAX_TASKS]
-    except Exception as exc:  # noqa: BLE001 – Klassifikation ist best effort, nie hart fehlschlagen
-        log.warning("jarvis-t3: Auftragszerlegung fehlgeschlagen (%s)", type(exc).__name__)
-    return []
+        data = json.loads(llm.chat(TURN_SYSTEM, prompt, json_mode=True))
+    except Exception as exc:  # noqa: BLE001 – der normale Antwortweg bleibt verfügbar
+        log.warning("jarvis: Gesprächseinordnung fehlgeschlagen (%s)", type(exc).__name__)
+        return TurnRoute()
+    if not isinstance(data, dict):
+        return TurnRoute()
+    clarification = data.get("clarification")
+    if isinstance(clarification, str) and clarification.strip():
+        return TurnRoute(clarification=clarification.strip()[:300])
+    tasks = data.get("tasks")
+    if not isinstance(tasks, list):
+        tasks = []
+    valid = [t.strip() for t in tasks if isinstance(t, str) and 0 < len(t.strip()) <= 500]
+    if valid and allow_tasks:
+        return check_tasks(llm, message, conversation, valid[:MAX_TASKS])
+    needs_context = data.get("needs_context") is True
+    reply = data.get("reply")
+    if valid or needs_context or not isinstance(reply, str) or len(reply) > 300:
+        reply = ""
+    return TurnRoute(needs_context=needs_context, reply=reply.strip())
+
+
+def check_tasks(llm, message: str, conversation: str, tasks: list[str]) -> TurnRoute:
+    """Vorgeschlagene Aktionen vor dem Start am Gespräch belegen."""
+    payload = json.dumps({"conversation": conversation, "message": message,
+                          "tasks": tasks}, ensure_ascii=False)
+    try:
+        check = json.loads(llm.chat(TASK_CHECK, payload, json_mode=True))
+    except Exception as exc:  # noqa: BLE001 – ohne Prüfung keinen Thread starten
+        log.warning("jarvis: Auftragsprüfung fehlgeschlagen (%s)", type(exc).__name__)
+        check = {}
+    if not isinstance(check, dict):
+        check = {}
+    decision = check.get("decision")
+    if decision == "execute":
+        targets = check.get("targets")
+        source = (message + "\n" + conversation).casefold()
+        if isinstance(targets, list) and len(targets) == len(tasks):
+            quotes = [t.strip().strip('“”„«»"').strip().casefold()
+                      for t in targets if isinstance(t, str)]
+            if len(quotes) == len(tasks) and all(q and q in source for q in quotes):
+                return TurnRoute(tasks=tasks)
+    if decision in ("answer", "lookup"):
+        return TurnRoute(needs_context=decision == "lookup")
+    question = check.get("question")
+    if not isinstance(question, str) or not question.strip():
+        question = "Welchen Auftrag soll ich genau ausführen?"
+    return TurnRoute(clarification=question.strip()[:300])
 
 
 def _state_path(settings) -> Path:
@@ -122,6 +186,7 @@ def delegate(settings, tasks: list[str]) -> list[dict]:
                  "task": task, "started": round(time.time(), 3),
                  "reported": False, "status": "running", "result": ""}
         if not entry["id"]:
+            entry["status"] = "failed"
             entry["error"] = "Thread konnte nicht gestartet werden"
         started.append(entry)
     if started:

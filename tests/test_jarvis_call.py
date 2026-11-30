@@ -16,6 +16,7 @@ from koprotokoll.config import Settings
 from koprotokoll.jarvis_call import (
     ACK_TEXT, CALL_HISTORY, MAX_AUDIO_BYTES, call_events, call_sentences, speech_text, validate_audio,
 )
+from koprotokoll.speech import Word
 from koprotokoll.summarize import LLM
 from test_koprotokoll import FakeTranscriber
 
@@ -179,8 +180,8 @@ def test_anruf_delegiert_auftraege_an_t3_threads(tmp_path, monkeypatch):
     s = Settings(data_dir=tmp_path, jarvis_enabled=True, jarvis_ref_audio=str(tmp_path / "stimme.wav"),
                  jarvis_answer_cmd="", llm_enabled=True, jarvis_call_t3=True,
                  jarvis_workdir=str(tmp_path), jarvis_t3_bin="t3")
-    monkeypatch.setattr(jarvis_t3, "classify_tasks",
-                        lambda llm, msg, conv="": ["Prüfe PR #65", "Installiere Plugin"])
+    monkeypatch.setattr(jarvis_t3, "route_turn",
+                        lambda *args, **kwargs: jarvis_t3.TurnRoute(tasks=["Prüfe PR #65", "Installiere Plugin"]))
     monkeypatch.setattr(jarvis_t3, "collect_results", lambda settings: [])
 
     def fake_delegate(settings, tasks):
@@ -209,7 +210,7 @@ def test_anruf_reicht_t3_ergebnisse_in_den_kontext_und_antwortet_normal(tmp_path
     s = Settings(data_dir=tmp_path, jarvis_enabled=True, jarvis_ref_audio=str(tmp_path / "stimme.wav"),
                  jarvis_answer_cmd="", llm_enabled=True, jarvis_call_t3=True,
                  jarvis_workdir=str(tmp_path), jarvis_t3_bin="t3")
-    monkeypatch.setattr(jarvis_t3, "classify_tasks", lambda llm, msg, conv="": [])
+    monkeypatch.setattr(jarvis_t3, "route_turn", lambda *args, **kwargs: jarvis_t3.TurnRoute())
     monkeypatch.setattr(jarvis_t3, "collect_results",
                         lambda settings: [{"title": "PR-Check", "result": "CI ist grün."}])
     seen = []
@@ -237,12 +238,12 @@ def test_anruf_nimmt_verlauf_aus_mitschnitten_wenn_client_keinen_sendet(tmp_path
     calls_dir = tmp_path / "jarvis" / "calls"
     calls_dir.mkdir(parents=True)
     (calls_dir / "20261130-140000-abc.json").write_text(json.dumps(
-        {"ts": 1, "question": "Wie ist der Stand bei PR 65?", "answer": "CI ist grün."}), encoding="utf-8")
+        {"ts": 1, "session": "runde", "question": "Wie ist der Stand bei PR 65?", "answer": "CI ist grün."}), encoding="utf-8")
     monkeypatch.setattr(jarvis, "tts_speech_stream",
                         lambda text, settings, out_path, append=False, on_chunk=None: out_path.write_bytes(b"x"))
     with TestClient(create_app(s, transcriber=FakeTranscriber(), llm=LLM(s), background=False)) as client:
         r = client.post("/api/jarvis/call",
-                        files={"file": ("meldung.wav", wav(), "audio/wav")}, data={"history": "[]"})
+                        files={"file": ("meldung.wav", wav(), "audio/wav")}, data={"history": "[]", "session": "runde"})
     texts = "".join(e.get("text", "") for e in events(r.text))
     assert "Wie ist der Stand bei PR 65?" in texts and "CI ist grün." in texts  # alter Verlauf im Prompt
 
@@ -317,9 +318,10 @@ def test_anrufverlauf_nur_innerhalb_sitzung(tmp_path):
     (calls_dir / "b.json").write_text(json.dumps(
         {"ts": 2, "question": "Neue Frage", "answer": "Neue Antwort", "session": "s-neu"}))
     s = Settings(data_dir=tmp_path)
+    (calls_dir / "c.json").write_text(json.dumps({"question": "Ohne Sitzung", "answer": "Alt"}))
     hist = jc.recent_call_history(s, "s-neu")
     assert [h.question for h in hist] == ["Neue Frage"]
-    assert [h.question for h in jc.recent_call_history(s, "")] == ["Alte Frage", "Neue Frage"]  # chronologisch
+    assert jc.recent_call_history(s, "") == []
 
 
 def test_anruf_client_sendet_session_und_barge_in_raeumt_warteschlange():
@@ -778,3 +780,87 @@ def test_anruf_respektiert_explizite_asr_sprache(monkeypatch, tmp_path):
         client.post("/api/jarvis/call",
                     files={"file": ("m.wav", wav(), "audio/wav")}, data={"history": "[]"})
     assert "en" in modes and "de" not in modes
+
+
+@pytest.mark.parametrize(("attempts", "expected"), [
+    ([[], ["Erholt."]], ["Erholt."]),
+    ([["Sofort."]], ["Sofort."]),
+    ([["  "], []], []),
+])
+def test_llm_wiederholt_nur_leeren_stream(tmp_path, monkeypatch, attempts, expected):
+    s = Settings(data_dir=tmp_path, jarvis_answer_cmd="fehler", llm_enabled=True)
+    starts = []
+    def command(*args, **kwargs):
+        starts.append(1)
+        return ""
+    streams = iter(attempts)
+    monkeypatch.setattr(jarvis, "command_answer", command)
+    monkeypatch.setattr(jarvis, "chat_stream", lambda *args: (part for part in next(streams)))
+    sentences = list(call_sentences(LLM(s), "Frage"))
+    assert sentences == (["Der Arbeitsassistent hat keine Rückmeldung geliefert. "] + expected if expected else [])
+    assert starts == [1]
+    assert list(streams) == []
+
+@pytest.mark.parametrize("needs_context", [True, False])
+def test_anruf_laesst_wissensstand_bei_alltagsfragen_weg(tmp_path, monkeypatch, needs_context):
+    settings = Settings(data_dir=tmp_path, jarvis_answer_cmd="", jarvis_context_cmd="quelle",
+                        llm_enabled=True)
+    prompts = []
+    retrievals = []
+    def context(*args):
+        retrievals.append(1)
+        return "Werkstattnotiz"
+    def answer(llm, system, user):
+        prompts.append(user)
+        yield "Antwort."
+    monkeypatch.setattr(LLM, "chat", lambda *args, **kwargs: json.dumps({"needs_context": needs_context}))
+    monkeypatch.setattr(jarvis, "build_context", context)
+    monkeypatch.setattr(jarvis, "chat_stream", answer)
+    monkeypatch.setattr(jarvis, "tts_speech_stream", lambda text, settings, path: path.write_bytes(b"x"))
+    result = list(call_events(wav(), FakeTranscriber(), LLM(settings), []))
+    assert '"done"' in result[-1]
+    assert retrievals == ([1] if needs_context else [])
+    assert ("Werkstattnotiz" in prompts[0]) == needs_context
+
+@pytest.mark.parametrize(("decision", "mode", "expected"), [
+    ({"reply": "Gerne."}, "short_reply", "Gerne."),
+    ({"clarification": "Welche Datei meinst du?", "tasks": ["Entferne die Datei."]},
+     "clarify", "Welche Datei meinst du?"),
+])
+def test_kurze_antwort_und_rueckfrage_brauchen_nur_einen_modellaufruf(
+    tmp_path, monkeypatch, decision, mode, expected,
+):
+    from koprotokoll import jarvis_t3
+
+    s = Settings(data_dir=tmp_path, jarvis_call_t3=True, jarvis_answer_cmd="", llm_enabled=True)
+    requests = []
+    def classify(*args, **kwargs):
+        requests.append(1)
+        return json.dumps(decision)
+    monkeypatch.setattr(LLM, "chat", classify)
+    monkeypatch.setattr(jarvis, "chat_stream", lambda *args: pytest.fail("Zweiter Modellaufruf"))
+    monkeypatch.setattr(jarvis_t3, "delegate", lambda *args: pytest.fail("Unerwarteter Auftrag"))
+    monkeypatch.setattr(jarvis, "tts_speech_stream", lambda text, settings, path: path.write_bytes(b"x"))
+    stream = events("".join(call_events(wav(), FakeTranscriber(), LLM(s), [])))
+    assert [e["text"] for e in stream if e["type"] == "text"] == [expected]
+    assert requests == [1] and stream[-1]["type"] == "done"
+    path, = (tmp_path / "jarvis" / "calls").glob("*.json")
+    assert json.loads(path.read_text())["route"] == mode
+
+def test_anruf_bestaetigt_nur_gestartete_auftraege(tmp_path, monkeypatch):
+    from koprotokoll import jarvis_t3
+
+    settings = Settings(data_dir=tmp_path, jarvis_call_t3=True, llm_enabled=True)
+    monkeypatch.setattr(FakeTranscriber, "transcribe", lambda self, audio, progress:
+                        [Word(0, 1, "Prüfe den Bericht und kopiere den Text.")])
+    decisions = iter(['{"tasks":["Bericht prüfen","Text kopieren"]}',
+                      '{"decision":"execute","targets":["Bericht","Text"]}'])
+    monkeypatch.setattr(LLM, "chat", lambda *args, **kwargs: next(decisions))
+    replies = iter([{"threadId": "abc"}, None])
+    monkeypatch.setattr(jarvis_t3, "run_t3", lambda *args, **kwargs: next(replies))
+    monkeypatch.setattr(jarvis, "tts_speech_stream", lambda text, settings, path: path.write_bytes(b"x"))
+    stream = events("".join(call_events(wav(), FakeTranscriber(), LLM(settings), [])))
+    success, missing = (e["text"] for e in stream if e["type"] == "text")
+    assert "1 Auftrag" in success and "Bericht prüfen" in success and "Text kopieren" not in success
+    assert "Startbestätigung" in missing and "Text kopieren" in missing
+    assert [e["status"] for e in jarvis_t3.load_state(settings)] == ["running", "failed"]

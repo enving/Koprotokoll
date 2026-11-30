@@ -79,8 +79,6 @@ def call_sentences(llm: LLM, message: str) -> Iterator[str]:
     if answer:
         yield from jarvis.iter_sentences([answer])
     elif settings.llm_enabled:
-        if command.strip():
-            yield "Der Arbeitsassistent hat keine Rückmeldung geliefert. "
         system = (
             f"{jarvis.SYSTEM_PROMPT}\n{jarvis.SPEAK_PROMPT}\n"
             "Du hast in diesem Anruf keine Werkzeuge für Arbeitsaufträge. "
@@ -88,17 +86,24 @@ def call_sentences(llm: LLM, message: str) -> Iterator[str]:
             # 30.11.: Tristan fand Antworten teils sarkastisch/unfreundlich.
             "Sei immer freundlich, hilfsbereit und aufmunternd — nie sarkastisch, nie spöttisch, "
             "nie belehrend. "
-            # 30.11.: Jarvis versprach „ich lösche das jetzt radikal“ — ohne Werkzeuge im Anruf.
-            "Lösch- oder Änderungsaufträge führst du nie selbst aus und versprichst du auch nie; "
-            "die delegierst du an T3 und bestätigst nur den Eingang. "
             # 30.11.: Antworten fingen immer mit „Hallo Tristan, ich höre dich gut“ an und
             # warfen ungefragt den ganzen Kompass-Stand in die Antwort.
             "Antworte direkt auf die Frage — keine Floskeln wie „ich höre dich“ am Anfang, und "
             "nicht in jeder Antwort wiederholen. Nenne offene Kompass-Punkte nur, wenn Tristan "
             "danach fragt oder es wirklich passt. Bei unklarer Frage kurz nachfragen statt raten."
         )
-        with closing(jarvis.chat_stream(llm, system, message)) as chunks:
-            yield from jarvis.iter_sentences(chunks)
+        for attempt in range(2):
+            with closing(jarvis.chat_stream(llm, system, message)) as chunks:
+                sentences = jarvis.iter_sentences(chunks)
+                first = next(sentences, None)
+                if first is not None:
+                    if command.strip():
+                        yield "Der Arbeitsassistent hat keine Rückmeldung geliefert. "
+                    yield first
+                    yield from sentences
+                    return
+            if attempt == 0:
+                log.info("Jarvis-Anruf: leerer Modellstream, zweiter Versuch")
 
 
 def condition_wav(path: Path) -> None:
@@ -142,6 +147,8 @@ def recent_call_history(settings, session: str = "", limit: int = 6) -> list[Exc
     reißen („neue Unterhaltung, kein Kontext“). Greift, wenn der Client keinen Verlauf mitsendet.
     Nur Mitschnitte derselben Sitzung (session), damit ein neues Gespräch frisch startet.
     """
+    if not session:
+        return []
     calls_dir = settings.data_dir / "jarvis" / "calls"
     out: list[Exchange] = []
     try:
@@ -155,7 +162,7 @@ def recent_call_history(settings, session: str = "", limit: int = 6) -> list[Exc
             data = json.loads(path.read_text())
         except (OSError, ValueError):
             continue
-        if session and data.get("session") not in (None, session):
+        if data.get("session") != session:
             continue  # andere Sitzung → nicht in diesen Verlauf mischen
         question, answer = str(data.get("question", "")), str(data.get("answer", ""))
         if question and answer:
@@ -342,22 +349,30 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
             history = recent_call_history(settings, session)
         conversation = "\n".join(f"Du: {turn.question}\nJarvis: {turn.answer}" for turn in history)
         user_text = f"{conversation}\n\nAktuelle Frage: {question}" if conversation else question
-        context = (jarvis.build_context(settings.jarvis_context_cmd, settings.jarvis_timeout)
-                   if settings.jarvis_context_cmd else "")
-        # T3-Delegation (30.11.): fertige Thread-Ergebnisse in den Kontext heben, dann die
-        # Wortmeldung in Aufträge zerlegen und als eigene Threads starten. Die Klassifikation
-        # bekommt den Verlauf mit, damit „Ja, mach das!“ auf die vorherige Aufgabe auflöst.
+        # Ein lokales Antwortkommando erhält weiterhin seinen konfigurierten Kontext.
+        # Im Modellpfad entscheidet dieselbe Einordnung über Wissensabruf und Delegation.
+        route = jarvis_t3.TurnRoute(needs_context=bool(settings.call_answer_cmd))
+        if settings.llm_enabled and (settings.jarvis_call_t3 or
+                                    (settings.jarvis_context_cmd and not settings.call_answer_cmd)):
+            route = jarvis_t3.route_turn(llm, question, conversation, allow_tasks=settings.jarvis_call_t3)
         delegated: list[dict] = []
-        if settings.jarvis_call_t3:
-            results = jarvis_t3.results_text(jarvis_t3.collect_results(settings))
-            if results:
-                context = f"{context}\n\n{results}" if context else results
-            tasks = jarvis_t3.classify_tasks(llm, question, conversation)
-            if tasks:
-                delegated = jarvis_t3.delegate(settings, tasks)
-                record["t3"] = [{"id": e["id"], "title": e["title"], "status": e["status"]}
-                               for e in delegated]
-                save_call_turn(call_path, record)
+        context = ""
+        if settings.jarvis_call_t3 and route.tasks:
+            delegated = jarvis_t3.delegate(settings, route.tasks)
+            record["route"] = "delegate"
+            record["t3"] = [{"id": e["id"], "title": e["title"], "status": e["status"]}
+                            for e in delegated]
+            save_call_turn(call_path, record)
+        elif route.clarification:
+            record["route"] = "clarify"
+        else:
+            record["route"] = "answer"
+            if route.needs_context and settings.jarvis_context_cmd:
+                context = jarvis.build_context(settings.jarvis_context_cmd, settings.jarvis_timeout)
+            record["knowledge_context"] = bool(context)
+            if settings.jarvis_call_t3:
+                results = jarvis_t3.results_text(jarvis_t3.collect_results(settings))
+                context = "\n\n".join(part for part in (context, results) if part)
         # Spoken-Style-Hinweis steht in der Nachricht selbst, damit auch der Harness
         # (KOPROTOKOLL_JARVIS_ANSWER_CMD, bekommt die Nachricht auf stdin) Klartext liefert.
         message = jarvis.SPEAK_PROMPT + "\n\n" + jarvis.build_user_message(user_text, context)
@@ -367,13 +382,21 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
             voice_failed = False
 
             def answer_stream():
-                if delegated:
-                    # Delegiert: sofort bestätigen, statt minutenlang zu warten.
-                    n = len(delegated)
-                    titles = "; ".join(e["title"] for e in delegated)
-                    w = "Auftrag" if n == 1 else "Aufträge"
-                    yield (f"Alles klar, ich habe {n} {w} an T3 übergeben: {titles}. "
-                           "Die Ergebnisse hole ich ins Gespräch zurück, sobald sie da sind.")
+                if route.clarification:
+                    yield route.clarification
+                elif route.reply and not context and not settings.call_answer_cmd:
+                    record["route"] = "short_reply"
+                    yield route.reply
+                elif delegated:
+                    started = [e for e in delegated if e["id"]]
+                    if started:
+                        n = len(started)
+                        titles = "; ".join(e["title"] for e in started)
+                        unit = "Auftrag" if n == 1 else "Aufträge"
+                        yield f"Ich habe {n} {unit} an T3 übergeben: {titles}. "
+                    failed = [e["title"] for e in delegated if not e["id"]]
+                    if failed:
+                        yield "Für folgende Aufträge fehlt die Startbestätigung: " + "; ".join(failed) + "."
                 else:
                     yield from call_sentences(llm, message)
 
@@ -400,6 +423,8 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
                 save_call_turn(call_path, record)
                 yield event("done")
             else:
+                record["outcome"] = "empty_answer"
+                save_call_turn(call_path, record)
                 log.warning("Jarvis-Anruf: leere Antwort, der Antwort-Stream lieferte keinen Text")
                 yield event("error", message="Jarvis hat keine Antwort geliefert.")
     except GeneratorExit:

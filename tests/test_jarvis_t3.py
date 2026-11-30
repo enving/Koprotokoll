@@ -5,61 +5,46 @@ from koprotokoll.config import Settings
 
 
 class FakeLLM:
-    def __init__(self, reply):
+    def __init__(self, reply, check='{"decision":"execute","targets":["Kalenderentwurf"]}'):
         self.reply = reply
+        self.check = check
         self.calls = []
 
     def chat(self, system, user, json_mode=False):
         self.calls.append((system, user, json_mode))
-        return self.reply
+        return self.check if system == jarvis_t3.TASK_CHECK else self.reply
 
 
-def test_classify_tasks_json_array_mit_json_mode():
-    llm = FakeLLM('["Aufgabe eins", "Aufgabe zwei"]')
-    assert jarvis_t3.classify_tasks(llm, "mach eins und zwei") == ["Aufgabe eins", "Aufgabe zwei"]
-    assert llm.calls[0][2] is True  # json_mode an
+def test_auftraege_werden_mit_verlauf_aufgeloest():
+    llm = FakeLLM('{"tasks":["Prüfe den Kalenderentwurf."],"needs_context":false}')
+    decision = jarvis_t3.route_turn(llm, "Ja, mach das.", "Jarvis: Soll ich den Kalenderentwurf prüfen?")
+    assert decision.tasks == ["Prüfe den Kalenderentwurf."]
+    assert "Kalenderentwurf" in llm.calls[0][1] and llm.calls[0][2]
+    llm.check = json.dumps({"decision": "execute", "targets": ['"Kalenderentwurf"']})
+    assert jarvis_t3.route_turn(llm, "Ja", "Prüfe den Kalenderentwurf").tasks == decision.tasks
 
 
-def test_classify_tasks_fallback_und_cap():
+def test_arbeitsverb_allein_startet_keinen_auftrag():
+    llm = FakeLLM('{"tasks":[],"needs_context":false}')
+    assert not jarvis_t3.route_turn(llm, "Was bedeutet Löschen?").tasks
+    assert len(llm.calls) == 1
+
+
+def test_router_prueft_typen_und_anzahl():
+    for reply in ["kein JSON", "[]", '{"tasks":[null,{}],"needs_context":"false"}']:
+        decision = jarvis_t3.route_turn(FakeLLM(reply), "Frage", "")
+        assert decision.tasks == [] and not decision.needs_context
+    llm = FakeLLM('{"tasks":["a","b","c","d","e","f"]}',
+                  check='{"decision":"execute","targets":["a","b","c","d","e"]}')
+    decision = jarvis_t3.route_turn(llm, "Prüfe a b c d e f")
+    assert decision.tasks == ["a","b","c","d","e"]
+
+
+def test_router_fehler_bleibt_beim_gespraech():
     class Boom:
-        def chat(self, *a, **k):
-            raise RuntimeError("kaputt")
-
-    assert jarvis_t3.classify_tasks(Boom(), "egal") == []
-    assert jarvis_t3.classify_tasks(FakeLLM("kein json"), "egal") == []
-    assert jarvis_t3.classify_tasks(FakeLLM('{"tasks": ["a"]}'), "x") == ["a"]
-    assert jarvis_t3.classify_tasks(FakeLLM('["a","b","c","d","e","f","g"]'), "x") == ["a", "b", "c", "d", "e"]
-
-
-def test_classify_tasks_imperativ_ohne_llm():
-    # 30.11.: „Löschen, löschen ist das alles spurlos.“ — klare Imperative gehen direkt als
-    # Auftrag durch, ohne LLM-Runde (das LLM hatte sie nicht erkannt).
-    class Boom:
-        def chat(self, *a, **k):
-            raise AssertionError("LLM darf bei Imperativ nicht aufgerufen werden")
-
-    msg = "Löschen, löschen ist das alles spurlos."
-    assert jarvis_t3.classify_tasks(Boom(), msg) == [msg]
-    assert jarvis_t3.classify_tasks(Boom(), "Prüfe bitte PR #65 auf CI-Status") == [
-        "Prüfe bitte PR #65 auf CI-Status"]
-    # Fragen bleiben LLM-Weg
-    llm = FakeLLM("[]")
-    assert jarvis_t3.classify_tasks(llm, "Was ist nischen-test genau?") == []
-    assert llm.calls  # LLM wurde gefragt
-
-
-def test_classify_tasks_mach_das_und_kontext():
-    # 30.11.: „Ja, mach das!“ ohne Kontext war nicht als Auftrag erkennbar — mit Verlauf
-    # geht die Wortmeldung samt Gespräch an das LLM.
-    class Boom:
-        def chat(self, *a, **k):
-            raise AssertionError("Imperativ darf LLM nicht rufen")
-
-    assert jarvis_t3.classify_tasks(Boom(), "Ja, mach das bitte.") == ["Ja, mach das bitte."]
-    assert jarvis_t3.classify_tasks(Boom(), "Ja, macht das.") == ["Ja, macht das."]
-    llm = FakeLLM("[]")
-    jarvis_t3.classify_tasks(llm, "Ja, bitte", "Du: Lösch nischen-test\nJarvis: Alles klar")
-    assert "Lösch nischen-test" in llm.calls[0][1]  # Verlauf landet im Klassifikations-Prompt
+        def chat(self, *args, **kwargs):
+            raise RuntimeError("Modell fehlt")
+    assert not jarvis_t3.route_turn(Boom(), "Prüfe die Notizen").tasks
 
 
 def test_delegate_startet_einen_thread_pro_auftrag(tmp_path, monkeypatch):
@@ -129,3 +114,13 @@ def test_collect_results_meldet_fertige_threads_genau_einmalig(tmp_path, monkeyp
 
     monkeypatch.setattr(jarvis_t3.subprocess, "run", fake_running)
     assert jarvis_t3.collect_results(s) == []
+
+def test_auftragspruefung_kann_fehlzuordnung_korrigieren():
+    for check, expected in [('{"decision":"lookup"}', "lookup"), ('{}', "clarify"),
+                            ('{"decision":"execute","targets":["Erfundener Gegenstand"]}', "clarify"),
+                            ('kein JSON', "clarify"), ('{"decision":"answer"}', "answer")]:
+        llm = FakeLLM('{"tasks":["Prüfe die Liste"]}', check=check)
+        route = jarvis_t3.route_turn(llm, "Was steht auf meiner Liste?")
+        assert not route.tasks
+        assert route.needs_context == (expected == "lookup")
+        assert bool(route.clarification) == (expected == "clarify")
