@@ -48,6 +48,20 @@ def test_classify_tasks_imperativ_ohne_llm():
     assert llm.calls  # LLM wurde gefragt
 
 
+def test_classify_tasks_mach_das_und_kontext():
+    # 30.11.: „Ja, mach das!“ ohne Kontext war nicht als Auftrag erkennbar — mit Verlauf
+    # geht die Wortmeldung samt Gespräch an das LLM.
+    class Boom:
+        def chat(self, *a, **k):
+            raise AssertionError("Imperativ darf LLM nicht rufen")
+
+    assert jarvis_t3.classify_tasks(Boom(), "Ja, mach das bitte.") == ["Ja, mach das bitte."]
+    assert jarvis_t3.classify_tasks(Boom(), "Ja, macht das.") == ["Ja, macht das."]
+    llm = FakeLLM("[]")
+    jarvis_t3.classify_tasks(llm, "Ja, bitte", "Du: Lösch nischen-test\nJarvis: Alles klar")
+    assert "Lösch nischen-test" in llm.calls[0][1]  # Verlauf landet im Klassifikations-Prompt
+
+
 def test_delegate_startet_einen_thread_pro_auftrag(tmp_path, monkeypatch):
     s = Settings(data_dir=tmp_path, jarvis_workdir=str(tmp_path), jarvis_t3_bin="t3")
     calls = []

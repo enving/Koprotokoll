@@ -109,6 +109,10 @@ class Settings:
     # braucht optionales Paket websockets). Default AUS, Fallback ist das HTTP-Streaming.
     jarvis_realtime: bool = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_REALTIME", "0") != "0")
     jarvis_timeout: float = field(default_factory=lambda: float(_env("KOPROTOKOLL_JARVIS_TIMEOUT", "120")))
+    # Sprechercheck im Anruf (30.11.): nur Tristans Stimme darf Anweisungen geben —
+    # Embedding-Kosinus gegen die Referenzstimme (jarvis_ref_audio), darunter wird ignoriert.
+    jarvis_speaker_check: bool = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_SPEAKER_CHECK", "1") == "1")
+    jarvis_speaker_threshold: float = field(default_factory=lambda: float(_env("KOPROTOKOLL_JARVIS_SPEAKER_THRESHOLD", "0.40")))
 
     # Google-Integration (Kalender + Gmail) – OAuth-Client aus der Google Cloud Console.
     google_client_id: str = field(default_factory=lambda: _env("KOPROTOKOLL_GOOGLE_CLIENT_ID", ""))

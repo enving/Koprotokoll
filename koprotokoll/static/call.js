@@ -44,6 +44,7 @@ let ready = false;
 let pending = [];              // Warteschlange fertiger Wortmeldungen (30.11.: mehrere auf einmal)
 let turnBusy = false;          // läuft gerade eine Antwort?
 let noiseAvg = 0;              // geschätzter Ruhepegel (EMA) — AirPods liefern anderen Pegel als das eingebaute Mikrofon
+let sessionId = "";            // Gesprächs-Sitzung: Verlauf bleibt serverseitig pro Sitzung (30.11.)
 
 function apiKey() { try { return localStorage.getItem(KEY_STORE) || ""; } catch { return ""; } }
 
@@ -271,7 +272,10 @@ async function pump() {
 // ---------------------------------------------------------------- Antwortstrom
 function stopSpeaking(bargeIn) {
   speakAbort?.abort();
-  if (bargeIn) setStatus("Hört zu …");
+  if (bargeIn) {
+    pending = [];  // Unterbrechen räumt die Warteschlange — sonst redet Jarvis trotz Stoppen weiter (30.11.)
+    setStatus("Hört zu …");
+  }
 }
 
 function cleanText(s) {
@@ -317,6 +321,7 @@ async function answerTurn(wav) {
   const form = new FormData();
   form.append("file", new Blob([wav], { type: "audio/wav" }), "meldung.wav");
   form.append("history", JSON.stringify(history.slice(-6)));
+  if (sessionId) form.append("session", sessionId);
   speakAbort?.abort();
   const reply = new AbortController();
   speakAbort = reply;
@@ -450,6 +455,9 @@ async function startCall() {
   ring = []; segment = []; history = [];
   pending = []; turnBusy = false;
   noiseAvg = 0;              // Ruhepegel pro Gespräch neu kalibrieren (AirPods vs. eingebautes Mikrofon)
+  // Neues Gespräch = neue Sitzung: serverseitiger Verlauf nur innerhalb derselben Sitzung.
+  sessionId = "s-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+  try { localStorage.setItem("koprotokoll_call_session", sessionId); } catch { /* optional */ }
   state = "listen";
   callBtn.innerHTML = '<span class="call-dot" aria-hidden="true">●</span>Auflegen';
   callBtn.classList.remove("primary");
@@ -503,5 +511,8 @@ function onHidden() {
 }
 document.addEventListener("visibilitychange", onHidden);
 window.addEventListener("pagehide", onHidden);
+
+// Sitzung nach Seiten-Reload wiederherstellen (Verlauf bleibt serverseitig pro Sitzung).
+try { sessionId = localStorage.getItem("koprotokoll_call_session") || sessionId; } catch { /* ignore */ }
 
 checkReady();

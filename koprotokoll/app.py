@@ -728,7 +728,8 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         return {"ready": True}
 
     @api.post("/api/jarvis/call", tags=["jarvis"])
-    def jarvis_call(file: UploadFile = File(...), history: str = Form("[]", max_length=24000)):
+    def jarvis_call(file: UploadFile = File(...), history: str = Form("[]", max_length=24000),
+                    session: str = Form("", max_length=64)):
         """Eine Wortmeldung beantworten. Die Antwort kommt satzweise als Ereignisstrom."""
         from .jarvis_call import CALL_HISTORY, MAX_AUDIO_BYTES, call_events, validate_audio
 
@@ -749,7 +750,8 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         # bouts to mine repositories“). Deshalb im Auto-Modus Primeline (de) fürs Gespräch;
         # eine explizit konfigurierte Sprache (KOPROTOKOLL_ASR_LANGUAGE) gewinnt.
         call_language = "de" if s.asr_language == "auto" else None
-        return StreamingResponse(call_events(data, select_transcriber(call_language), source, conversation),
+        return StreamingResponse(call_events(data, select_transcriber(call_language), source,
+                                             conversation, session=session.strip()[:64]),
                                  media_type="text/event-stream",
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 

@@ -58,9 +58,13 @@ def event(kind: str, **values) -> str:
 
 
 def speech_text(sentence: str) -> str:
-    """Markdown-Artefakte entfernen, bevor der Satz vorgelesen wird (Links, *, `, #, …)."""
+    """Markdown-Artefakte entfernen, bevor der Satz vorgelesen wird (Links, *, `, #, …).
+
+    Bindestriche werden zu Leerzeichen: „folge-30-datenschutz-betriebsrat“ wurde vorgelesen
+    als „folge minus 30 …“ — 30.11. hörte Tristan mehrfach „-30“."""
     cleaned = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", sentence)  # [Text](url) → Text
     cleaned = re.sub(r"[*_`#>~\[\]()]", "", cleaned)
+    cleaned = cleaned.replace("-", " ")
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
@@ -83,7 +87,10 @@ def call_sentences(llm: LLM, message: str) -> Iterator[str]:
             "Behaupte nie, einen Auftrag ausgeführt, gespeichert oder weitergeleitet zu haben. "
             # 30.11.: Tristan fand Antworten teils sarkastisch/unfreundlich.
             "Sei immer freundlich, hilfsbereit und aufmunternd — nie sarkastisch, nie spöttisch, "
-            "nie belehrend."
+            "nie belehrend. "
+            # 30.11.: Jarvis versprach „ich lösche das jetzt radikal“ — ohne Werkzeuge im Anruf.
+            "Lösch- oder Änderungsaufträge führst du nie selbst aus und versprichst du auch nie; "
+            "die delegierst du an T3 und bestätigst nur den Eingang."
         )
         with closing(jarvis.chat_stream(llm, system, message)) as chunks:
             yield from jarvis.iter_sentences(chunks)
@@ -123,11 +130,12 @@ def save_call_turn(path: Path, record: dict[str, object]) -> None:
         log.warning("Jarvis-Anruf: Wortmeldung konnte nicht gespeichert werden")
 
 
-def recent_call_history(settings, limit: int = 6) -> list[Exchange]:
+def recent_call_history(settings, session: str = "", limit: int = 6) -> list[Exchange]:
     """Letzte beantwortete Wortmeldungen aus den Mitschnitten als Verlauf.
 
     30.11.: Tristan spricht durchgehend mit Jarvis — nach Seiten-Reload darf der Faden nicht
     reißen („neue Unterhaltung, kein Kontext“). Greift, wenn der Client keinen Verlauf mitsendet.
+    Nur Mitschnitte derselben Sitzung (session), damit ein neues Gespräch frisch startet.
     """
     calls_dir = settings.data_dir / "jarvis" / "calls"
     out: list[Exchange] = []
@@ -142,6 +150,8 @@ def recent_call_history(settings, limit: int = 6) -> list[Exchange]:
             data = json.loads(path.read_text())
         except (OSError, ValueError):
             continue
+        if session and data.get("session") not in (None, session):
+            continue  # andere Sitzung → nicht in diesen Verlauf mischen
         question, answer = str(data.get("question", "")), str(data.get("answer", ""))
         if question and answer:
             out.append(Exchange(question=question[:1500], answer=answer[:1500]))
@@ -149,8 +159,62 @@ def recent_call_history(settings, limit: int = 6) -> list[Exchange]:
     return out
 
 
+# Referenz-Stimme für den Sprechercheck — Embedding pro Prozess cachen.
+_ref_embedding_cache: dict[str, object] = {}
+
+
+def _embedding(settings, wav_bytes: bytes):
+    """Sprecher-Embedding einer Aufnahme (16 kHz mono float32), Modell lokal (eres2net)."""
+    import numpy as np
+    import sherpa_onnx
+    from .audio import load_wav, to_wav16k
+
+    emb_model = settings.data_dir / "models" / "speaker-embedding-eres2net.onnx"
+    if not emb_model.exists():
+        return None
+    with TemporaryDirectory(prefix="spk-", dir=settings.data_dir / "tmp") as tmp:
+        src = Path(tmp) / "in.wav"
+        src.write_bytes(wav_bytes)
+        dst = Path(tmp) / "a16.wav"
+        to_wav16k(src, dst)
+        audio = load_wav(dst)
+    extractor = sherpa_onnx.SpeakerEmbeddingExtractor(
+        sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=str(emb_model)))
+    stream = extractor.create_stream()
+    stream.accept_waveform(16000, audio)
+    stream.input_finished()
+    vec = np.array(extractor.compute(stream), dtype=np.float64)
+    norm = float(np.linalg.norm(vec))
+    return vec / norm if norm else None
+
+
+def speaker_score(settings, wav_bytes: bytes) -> float | None:
+    """Kosinus-Ähnlichkeit der Aufnahme zur Referenzstimme; None = Check nicht möglich.
+
+    Kalibriert 30.11.: eigene Stimme 0,49–1,0, fremde Stimme (TTS) 0,05. Fail-open: bei
+    Fehlern None (Check aus)."""
+    ref = settings.jarvis_ref_audio or str(settings.data_dir / "jarvis-stimme.wav")
+    if not settings.jarvis_speaker_check or not Path(ref).is_file():
+        return None
+    try:
+        mtime = Path(ref).stat().st_mtime
+        cache_key = f"{ref}:{mtime}"
+        if cache_key not in _ref_embedding_cache:
+            _ref_embedding_cache.clear()
+            _ref_embedding_cache[cache_key] = _embedding(settings, Path(ref).read_bytes())
+        ref_emb = _ref_embedding_cache.get(cache_key)
+        cur = _embedding(settings, wav_bytes)
+        if ref_emb is None or cur is None:
+            return None
+        import numpy as np
+        return float(np.dot(ref_emb, cur))
+    except Exception as exc:  # noqa: BLE001 – Check darf den Anruf nie brechen
+        log.warning("Jarvis-Anruf: Sprechercheck fehlgeschlagen (%s)", type(exc).__name__)
+        return None
+
+
 def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
-                history: list[Exchange]) -> Iterator[str]:
+                history: list[Exchange], session: str = "") -> Iterator[str]:
     settings = llm.s
     tmp_root = settings.data_dir / "tmp"
     call_path: Path | None = None
@@ -162,10 +226,35 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
         if not question:
             yield event("error", message="Ich habe keine Sprache erkannt. Sprich noch einmal.")
             return
+        # Sprechercheck (30.11.): nur Tristans Stimme darf Anweisungen geben — sonst geht
+        # aus dem Hintergrund manchmal was rein. Unter Schwellenwert: nicht beantworten.
+        score = speaker_score(settings, data)
+        if score is not None and score < settings.jarvis_speaker_threshold:
+            now = time.time()
+            name = time.strftime("%Y%m%d-%H%M%S", time.localtime(now)) + f"-{uuid.uuid4().hex}.json"
+            call_path = settings.data_dir / "jarvis" / "calls" / name
+            record = {"ts": round(now, 3), "question": question, "answer": "",
+                      "speaker_ok": False, "speaker_score": round(score, 3)}
+            if session:
+                record["session"] = session
+            save_call_turn(call_path, record)
+            log.info("Jarvis-Anruf: Sprechercheck %.3f < %.3f — ignoriere Wortmeldung",
+                     score, settings.jarvis_speaker_threshold)
+            yield event("question", text=question)
+            yield event("error", message="Das klang nicht nach Tristan — ich höre nur auf seine Stimme.")
+            return
+        if score is not None:
+            log.info("Jarvis-Anruf: Sprechercheck %.3f (Schwelle %.3f)", score,
+                     settings.jarvis_speaker_threshold)
         now = time.time()
         name = time.strftime("%Y%m%d-%H%M%S", time.localtime(now)) + f"-{uuid.uuid4().hex}.json"
         call_path = settings.data_dir / "jarvis" / "calls" / name
         record = {"ts": round(now, 3), "question": question, "answer": ""}
+        if session:
+            record["session"] = session
+        if score is not None:
+            record["speaker_ok"] = True
+            record["speaker_score"] = round(score, 3)
         save_call_turn(call_path, record)
         # Aufnahme mitspeichern (lokal, gitignored) + Format/Pegel loggen: Diagnose AirPods
         # (30.11.: Transkription aus dem Anruf deutlich schlechter als über Kurzbefehl).
@@ -202,19 +291,20 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
         except Exception:  # noqa: BLE001 – Ack ist best effort, die Antwort zählt
             log.warning("Jarvis-Anruf: Ack-Sprachausgabe fehlgeschlagen")
         if not history:
-            history = recent_call_history(settings)
+            history = recent_call_history(settings, session)
         conversation = "\n".join(f"Du: {turn.question}\nJarvis: {turn.answer}" for turn in history)
         user_text = f"{conversation}\n\nAktuelle Frage: {question}" if conversation else question
         context = (jarvis.build_context(settings.jarvis_context_cmd, settings.jarvis_timeout)
                    if settings.jarvis_context_cmd else "")
         # T3-Delegation (30.11.): fertige Thread-Ergebnisse in den Kontext heben, dann die
-        # Wortmeldung in Aufträge zerlegen und als eigene Threads starten.
+        # Wortmeldung in Aufträge zerlegen und als eigene Threads starten. Die Klassifikation
+        # bekommt den Verlauf mit, damit „Ja, mach das!“ auf die vorherige Aufgabe auflöst.
         delegated: list[dict] = []
         if settings.jarvis_call_t3:
             results = jarvis_t3.results_text(jarvis_t3.collect_results(settings))
             if results:
                 context = f"{context}\n\n{results}" if context else results
-            tasks = jarvis_t3.classify_tasks(llm, question)
+            tasks = jarvis_t3.classify_tasks(llm, question, conversation)
             if tasks:
                 delegated = jarvis_t3.delegate(settings, tasks)
                 record["t3"] = [{"id": e["id"], "title": e["title"], "status": e["status"]}

@@ -177,7 +177,8 @@ def test_anruf_delegiert_auftraege_an_t3_threads(tmp_path, monkeypatch):
     s = Settings(data_dir=tmp_path, jarvis_enabled=True, jarvis_ref_audio=str(tmp_path / "stimme.wav"),
                  jarvis_answer_cmd="", llm_enabled=True, jarvis_call_t3=True,
                  jarvis_workdir=str(tmp_path), jarvis_t3_bin="t3")
-    monkeypatch.setattr(jarvis_t3, "classify_tasks", lambda llm, msg: ["Prüfe PR #65", "Installiere Plugin"])
+    monkeypatch.setattr(jarvis_t3, "classify_tasks",
+                        lambda llm, msg, conv="": ["Prüfe PR #65", "Installiere Plugin"])
     monkeypatch.setattr(jarvis_t3, "collect_results", lambda settings: [])
 
     def fake_delegate(settings, tasks):
@@ -206,7 +207,7 @@ def test_anruf_reicht_t3_ergebnisse_in_den_kontext_und_antwortet_normal(tmp_path
     s = Settings(data_dir=tmp_path, jarvis_enabled=True, jarvis_ref_audio=str(tmp_path / "stimme.wav"),
                  jarvis_answer_cmd="", llm_enabled=True, jarvis_call_t3=True,
                  jarvis_workdir=str(tmp_path), jarvis_t3_bin="t3")
-    monkeypatch.setattr(jarvis_t3, "classify_tasks", lambda llm, msg: [])
+    monkeypatch.setattr(jarvis_t3, "classify_tasks", lambda llm, msg, conv="": [])
     monkeypatch.setattr(jarvis_t3, "collect_results",
                         lambda settings: [{"title": "PR-Check", "result": "CI ist grün."}])
     seen = []
@@ -242,6 +243,71 @@ def test_anruf_nimmt_verlauf_aus_mitschnitten_wenn_client_keinen_sendet(tmp_path
                         files={"file": ("meldung.wav", wav(), "audio/wav")}, data={"history": "[]"})
     texts = "".join(e.get("text", "") for e in events(r.text))
     assert "Wie ist der Stand bei PR 65?" in texts and "CI ist grün." in texts  # alter Verlauf im Prompt
+
+
+def test_speech_text_liest_bindestriche_nicht_als_minus():
+    # 30.11.: „folge-30-datenschutz-betriebsrat“ wurde vorgelesen als „folge minus 30 …“.
+    assert "-" not in speech_text("folge-30-datenschutz-betriebsrat, seit 33 Tagen offen")
+    assert "folge 30 datenschutz betriebsrat" in speech_text("folge-30-datenschutz-betriebsrat")
+
+
+def test_anruf_speakercheck_weist_fremde_stimme_ab(tmp_path, monkeypatch):
+    # 30.11.: nur Tristans Stimme darf Anweisungen geben. Unter Schwellenwert: keine
+    # Antwort, kein Delegieren, Mitschnitt mit speaker_ok=false.
+    import koprotokoll.jarvis_call as jc
+
+    monkeypatch.setattr(jc, "speaker_score", lambda settings, data: 0.05)
+    monkeypatch.setattr(jarvis, "tts_speech_stream",
+                        lambda text, settings, out_path, append=False, on_chunk=None: out_path.write_bytes(b"x"))
+    with make_client(tmp_path) as client:
+        r = client.post("/api/jarvis/call",
+                        files={"file": ("meldung.wav", wav(), "audio/wav")}, data={"history": "[]"})
+        saved, = client.get("/api/jarvis/calls").json()["calls"]
+        detail = client.get(f"/api/jarvis/calls/{saved['name']}").json()
+    ev = events(r.text)
+    assert ev[-1]["type"] == "error" and "Stimme" in ev[-1]["message"]
+    assert detail["speaker_ok"] is False and detail["speaker_score"] == 0.05
+    assert detail["answer"] == ""
+
+
+def test_anruf_speakercheck_laesst_eigene_stimme_durch(tmp_path, monkeypatch):
+    import koprotokoll.jarvis_call as jc
+
+    monkeypatch.setattr(jc, "speaker_score", lambda settings, data: 0.8)
+    monkeypatch.setattr(jarvis, "tts_speech_stream",
+                        lambda text, settings, out_path, append=False, on_chunk=None: out_path.write_bytes(b"x"))
+    with make_client(tmp_path) as client:
+        r = client.post("/api/jarvis/call",
+                        files={"file": ("meldung.wav", wav(), "audio/wav")}, data={"history": "[]"})
+        saved, = client.get("/api/jarvis/calls").json()["calls"]
+        detail = client.get(f"/api/jarvis/calls/{saved['name']}").json()
+    assert events(r.text)[-1]["type"] == "done"
+    assert detail["speaker_ok"] is True
+
+
+def test_anrufverlauf_nur_innerhalb_sitzung(tmp_path):
+    # 30.11.: neues Gespräch startet frisch — alte Mitschnitte anderer Sitzungen nicht mischen.
+    import koprotokoll.jarvis_call as jc
+
+    calls_dir = tmp_path / "jarvis" / "calls"
+    calls_dir.mkdir(parents=True)
+    (calls_dir / "a.json").write_text(json.dumps(
+        {"ts": 1, "question": "Alte Frage", "answer": "Alte Antwort", "session": "s-alt"}))
+    (calls_dir / "b.json").write_text(json.dumps(
+        {"ts": 2, "question": "Neue Frage", "answer": "Neue Antwort", "session": "s-neu"}))
+    s = Settings(data_dir=tmp_path)
+    hist = jc.recent_call_history(s, "s-neu")
+    assert [h.question for h in hist] == ["Neue Frage"]
+    assert [h.question for h in jc.recent_call_history(s, "")] == ["Alte Frage", "Neue Frage"]  # chronologisch
+
+
+def test_anruf_client_sendet_session_und_barge_in_raeumt_warteschlange():
+    import koprotokoll
+    js = (Path(koprotokoll.__file__).parent / "static" / "call.js").read_text()
+    assert 'form.append("session"' in js               # Sitzung wird mitgeschickt
+    assert "koprotokoll_call_session" in js            # nach Reload wiederhergestellt
+    stop_block = js.split("function stopSpeaking(", 1)[1].split("}", 1)[0]
+    assert "pending = []" in stop_block                # Unterbrechen stoppt auch die Warteschlange
 
 
 def test_anruf_systemprompt_verbietet_sarkasmus(tmp_path, monkeypatch):

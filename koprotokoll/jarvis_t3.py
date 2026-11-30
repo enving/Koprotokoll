@@ -27,7 +27,7 @@ TERMINAL_STATES = ("completed", "failed", "cancelled", "error")
 IMPERATIVE = re.compile(
     r"\b(lösch\w*|entfern\w*|ändere|änder\w*|installier\w*|aktualisier\w*|push\w*|erstelle|"
     r"baue|bau\w*|räum\w*|fix\w*|reparier\w*|führe\s+aus|starte|schreibe|lade\s+hoch|check\w*|"
-    r"prüfe|teste|update\w*)\b",
+    r"prüfe|teste|update\w*|mach\s+(das|es|bitte|das\s+bitte|es\s+bitte)|macht\s+(das|es|bitte))\b",
     re.IGNORECASE,
 )
 
@@ -40,12 +40,16 @@ CLASSIFY_SYSTEM = (
 )
 
 
-def classify_tasks(llm, message: str) -> list[str]:
-    """LLM-Zerlegung der Wortmeldung in Aufträge; bei jedem Fehler konservativ []."""
+def classify_tasks(llm, message: str, conversation: str = "") -> list[str]:
+    """LLM-Zerlegung der Wortmeldung in Aufträge; bei jedem Fehler konservativ [].
+
+    conversation ist der bisherige Gesprächsverlauf — Kurzantworten wie „Ja, mach das!"
+    lösen sich nur daraus auf (30.11.)."""
     if IMPERATIVE.search(message):
         return [message.strip()[:500]]
+    prompt = message if not conversation else f"Bisheriges Gespräch:\n{conversation}\n\nAktuelle Wortmeldung: {message}"
     try:
-        raw = llm.chat(CLASSIFY_SYSTEM, message, json_mode=True)
+        raw = llm.chat(CLASSIFY_SYSTEM, prompt, json_mode=True)
         data = json.loads(raw)
         if isinstance(data, list):
             tasks = [str(t).strip() for t in data if str(t).strip()]
