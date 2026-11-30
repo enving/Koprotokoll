@@ -90,7 +90,12 @@ def call_sentences(llm: LLM, message: str) -> Iterator[str]:
             "nie belehrend. "
             # 30.11.: Jarvis versprach „ich lösche das jetzt radikal“ — ohne Werkzeuge im Anruf.
             "Lösch- oder Änderungsaufträge führst du nie selbst aus und versprichst du auch nie; "
-            "die delegierst du an T3 und bestätigst nur den Eingang."
+            "die delegierst du an T3 und bestätigst nur den Eingang. "
+            # 30.11.: Antworten fingen immer mit „Hallo Tristan, ich höre dich gut“ an und
+            # warfen ungefragt den ganzen Kompass-Stand in die Antwort.
+            "Antworte direkt auf die Frage — keine Floskeln wie „ich höre dich“ am Anfang, und "
+            "nicht in jeder Antwort wiederholen. Nenne offene Kompass-Punkte nur, wenn Tristan "
+            "danach fragt oder es wirklich passt. Bei unklarer Frage kurz nachfragen statt raten."
         )
         with closing(jarvis.chat_stream(llm, system, message)) as chunks:
             yield from jarvis.iter_sentences(chunks)

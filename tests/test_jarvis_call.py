@@ -345,6 +345,8 @@ def test_anruf_systemprompt_verbietet_sarkasmus(tmp_path, monkeypatch):
     monkeypatch.setattr(jarvis, "chat_stream", fake_chat)
     list(call_sentences(LLM(s), "Hallo"))
     assert "nie sarkastisch" in seen["system"] and "freundlich" in seen["system"]
+    # 30.11.: keine "ich höre dich"-Floskeln, kein ungefragter Kompass-Stand in jeder Antwort
+    assert "keine Floskeln" in seen["system"] and "nur, wenn Tristan danach fragt" in seen["system"]
 
 
 def test_condition_wav_macht_leise_stimme_lauter(tmp_path):
