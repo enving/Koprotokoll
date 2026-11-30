@@ -1,10 +1,20 @@
-"""Klassifikation (Issue #62): Backfill, Label-Filter und API – mit Fake-Klassifizierer."""
+"""Klassifikation (Issue #62): Backfill, Label-Filter und API – mit Fake-Klassifizierer.
 
+Plus Issue #61: lokales ONNX-Modell (Embeddings + Few-shot-Head), Ziel-Repo-Erkennung
+und Übergabe-Text.
+"""
+
+import hashlib
+import re
+
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
 from koprotokoll.app import create_app
-from koprotokoll.classify import Classification, KeywordClassifier, classify_meeting, meeting_text
+from koprotokoll.classify import (Classification, FewShotHead, KeywordClassifier,
+                                  LocalModelClassifier, build_handoff, classify_meeting,
+                                  detect_repo, meeting_text)
 from koprotokoll.config import Settings
 from koprotokoll.db import Database
 from koprotokoll.labels import parse_label_set
@@ -232,3 +242,122 @@ def test_webhook_payload_mit_labels(tmp_path):
             assert payload["data"]["labels"] == ["meeting"]
         finally:
             rx.server.shutdown()
+
+
+# ------------------------------------------- Lokales Modell + Repo + Übergabe (Issue #61)
+MODEL_SET = parse_label_set({
+    "threshold": 0.2,
+    "labels": [
+        {"name": "privat", "description": "Privater Kram",
+         "examples": ["Arzttermin vereinbaren", "Geburtstag Geschenk kaufen"]},
+        {"name": "aufgabe", "description": "Auftrag an ein Repo oder einen Agenten",
+         "examples": ["Leg ein Issue in enving/Koprotokoll an: Doku zur API fehlt"]},
+        {"name": "meeting", "description": "Echtes Meeting",
+         "examples": ["Team Weekly Budget besprechen"]},
+    ],
+})
+
+
+class FakeEmbedder:
+    """Deterministisch: gemittelte Token-Hash-Vektoren – Texte mit gleichen Wörtern liegen nah."""
+
+    def __init__(self, dim=64):
+        self.dim = dim
+
+    def embed(self, texts, prefix=""):
+        X = np.zeros((len(texts), self.dim), dtype=np.float32)
+        for i, t in enumerate(texts):
+            for tok in re.sub(r"[^\w]+", " ", (prefix + t).lower()).split():
+                h = int(hashlib.md5(tok.encode()).hexdigest(), 16) % self.dim
+                X[i, h] += 1.0
+            n = np.linalg.norm(X[i])
+            if n:
+                X[i] /= n
+        return X
+
+
+def test_fewshot_head_trennt_labels_und_proba_summiert_zu_eins():
+    emb = FakeEmbedder()
+    texts, ys = [], []
+    for i, label in enumerate(MODEL_SET.labels):
+        for t in [label.name, label.description, *label.examples]:
+            texts.append(t)
+            ys.append(i)
+    head = FewShotHead([l.name for l in MODEL_SET.labels]).fit(emb.embed(texts), np.array(ys))
+    P = head.predict_proba(emb.embed(["Leg ein Issue in enving/Koprotokoll an: Doku fehlt"]))
+    assert P.shape == (1, 3)
+    assert abs(P.sum() - 1.0) < 1e-6
+    assert head.labels[int(P.argmax())] == "aufgabe"
+
+
+def test_local_model_classifier_few_shot_top_label():
+    clf = LocalModelClassifier(embedder=FakeEmbedder())
+    r = clf.classify("Leg bitte ein Issue in enving/Koprotokoll an: Doku zur API fehlt", MODEL_SET)
+    assert r.engine == "onnx-embedding+few-shot"
+    assert max(r.scores, key=r.scores.get) == "aufgabe"
+    assert "aufgabe" in r.labels
+
+
+def test_local_model_classifier_fallback_auf_keyword_ohne_embedder():
+    clf = LocalModelClassifier(embedder=None)
+    r = clf.classify("Budget Projekt besprechen beim Meeting mit dem Kunden", TEST_SET)
+    assert r.engine == "keyword-heuristik"
+    assert "meeting" in r.labels
+
+
+def test_detect_repo():
+    assert detect_repo("Leg ein Issue in enving/Koprotokoll an: Doku fehlt") == "enving/Koprotokoll"
+    assert detect_repo("mach in kodiktat einen PR mit deutschem Commit") == "enving/kodiktat"
+    assert detect_repo("allgemeines Thema ohne Repo-Bezug") is None
+    assert detect_repo("siehe z. B. die Doku") is None
+    assert detect_repo("") is None
+
+
+def test_classify_meeting_erkennt_target_repo_bei_aufgabe(tmp_path):
+    db = make_db(tmp_path)
+    mid = db.create_meeting("Auftrag", "test")
+    db.replace_segments(mid, [{"start": 0.0, "end": 2.0, "speaker": "S1",
+                              "text": "Leg ein Issue in enving/Koprotokoll an: Doku fehlt"}])
+    r = classify_meeting(db, mid, FakeClassifier(["aufgabe"]), TEST_SET)
+    assert r["target_repo"] == "enving/Koprotokoll"
+    assert db.get_meeting(mid)["meta"]["target_repo"] == "enving/Koprotokoll"
+    assert db.get_meeting(mid)["meta"]["classification"]["target_repo"] == "enving/Koprotokoll"
+    # Ohne Label „aufgabe“ wird kein Repo gesetzt.
+    mid2 = add_meeting(db, "Nur Meeting")
+    r2 = classify_meeting(db, mid2, FakeClassifier(["meeting"]), TEST_SET)
+    assert r2["target_repo"] is None
+    assert "target_repo" not in db.get_meeting(mid2)["meta"]
+
+
+def test_build_handoff_markdown_mit_repo_und_auszug(tmp_path):
+    db = make_db(tmp_path)
+    mid = db.create_meeting("Übergabe-Test", "test")
+    db.replace_segments(mid, [{"start": 0.0, "end": 2.0, "speaker": "S1",
+                              "text": "Issue in enving/kodiktat anlegen: Hotkey konfigurierbar"}])
+    classify_meeting(db, mid, FakeClassifier(["aufgabe"]), MODEL_SET)
+    h = build_handoff(db, mid, MODEL_SET)
+    assert h["target_repo"] == "enving/kodiktat"
+    assert h["labels"] == ["aufgabe"]
+    assert "# Übergabe: Übergabe-Test" in h["markdown"]
+    assert "enving/kodiktat" in h["markdown"]
+    assert "Hotkey konfigurierbar" in h["markdown"]
+    with pytest.raises(KeyError):
+        build_handoff(db, 999, TEST_SET)
+
+
+def test_api_handoff_endpoint(tmp_path):
+    with make_client(tmp_path, classifier=FakeClassifier(["aufgabe"])) as client:
+        db = client.app.state.db
+        mid = db.create_meeting("Api-Übergabe", "test")
+        db.replace_segments(mid, [{"start": 0.0, "end": 1.0, "speaker": "S1",
+                                  "text": "in enving/Koprotokoll ein Issue anlegen"}])
+        db.update_meeting(mid, status="done")
+        r = client.get(f"/api/meetings/{mid}/handoff")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["target_repo"] == "enving/Koprotokoll"
+        assert "enving/Koprotokoll" in body["markdown"]
+        m = client.get(f"/api/meetings/{mid}").json()
+        assert "target_repo" in m  # Feld in der Meeting-Antwort vorhanden
+        assert "target_repo" in client.get("/api/meetings").json()[0]
+        assert client.get("/api/meetings/999/handoff").status_code == 404

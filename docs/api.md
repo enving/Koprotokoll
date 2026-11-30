@@ -29,7 +29,7 @@ curl -H "Authorization: Bearer $KEY" -o aufnahme.wav "http://localhost:8000/api/
 |---|---|
 | Meetings | `GET/POST /api/meetings`, `GET/PATCH/DELETE /api/meetings/{id}`, `POST /api/meetings/bulk-delete` (`{"ids": […]}` löscht mehrere auf einmal), `…/audio` (`?download=1` als Datei), `…/export`, `…/summarize`, `…/ask`, `…/bookmarks` |
 | Suche | `GET /api/search?q=` (optional `&label=…` schränkt auf Meetings mit diesem Label ein) |
-| Klassifikation | `GET /api/labels`, `POST /api/meetings/{id}/classify`, `POST /api/meetings/classify-all` |
+| Klassifikation | `GET /api/labels`, `POST /api/meetings/{id}/classify`, `POST /api/meetings/classify-all`, `GET /api/meetings/{id}/handoff` |
 | Bots | `POST/GET /api/bots`, `GET/DELETE /api/bots/{id}` |
 | Webhooks | `GET/POST /api/webhooks`, `DELETE /api/webhooks/{id}`, `POST /api/webhooks/{id}/test` |
 | Transkription (OpenAI-kompatibel) | `POST /v1/audio/transcriptions` |
@@ -137,6 +137,17 @@ unverändert).
 - Backfill ist **additiv**: bestehende Labels, Titel und Notizen bleiben erhalten, neue
   Labels werden ergänzt. Das Klassifikations-Protokoll (Engine, Zeitpunkt, Schwelle,
   Scores) landet in `meta.classification`.
+- `GET /api/meetings/{id}/handoff` liefert einen **Übergabe-Text auf Deutsch** (`markdown`)
+  mit Labels, erkanntem Ziel-Repo (`target_repo`, z. B. `enving/Koprotokoll`) und
+  Transkript-Auszug – zur Weitergabe an ein anderes Repo oder einen Agenten.
+- Bei Label `aufgabe` wird das angesprochene Repository automatisch erkannt
+  (`owner/repo`-Nennung oder bekannter Ko-Repo-Name wie „kodiktat“) und in
+  `meta.target_repo` gespeichert; in Listen- und Detailantworten als `target_repo`.
+- **Klassifikator:** Liegt unter `<Datenordner>/models/classifier` ein ONNX-Modell
+  (`python scripts/download_models.py --classifier` lädt BERT multilingual, quantized, CPU),
+  arbeitet die Pipeline mit `LocalModelClassifier` (Embeddings per ONNX Runtime +
+  Few-shot-Head aus den Label-Beispielen, Engine `onnx-embedding+few-shot`, nur numpy/onnxruntime,
+  keine Cloud). Ohne Modell fällt sie auf die Keyword-Heuristik zurück.
 - Neue Meetings werden nach Abschluss der Pipeline automatisch klassifiziert; Webhooks
   (`meeting.completed`) liefern `labels` im Payload.
 

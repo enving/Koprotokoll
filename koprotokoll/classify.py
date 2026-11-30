@@ -1,17 +1,26 @@
 """Lokale Meeting-Klassifikation: Backfill bestehender Meetings + Auto-Schritt (Issue #62).
 
-Der Klassifizierer ist austauschbar (Protokoll `Classifier`): bis das lokale Modell aus
-Issue #61 steht, greift die keyword-basierte Heuristik `KeywordClassifier`; Tests nutzen
-einen Fake. Labels landen additiv in `meta.labels` – bestehende Labels, Titel und Notizen
-bleiben erhalten. Label-Sets kommen aus `labels.py` (Issue #63, JSON konfigurierbar).
+Der Klassifizierer ist austauschbar (Protokoll `Classifier`): `LocalModelClassifier` nutzt
+bei vorhandenem Modell (Issue #61: BERT multilingual als ONNX auf CPU + Few-shot-Head
+aus den Label-Beispielen) Embeddings, sonst greift die keyword-basierte Heuristik
+`KeywordClassifier`; Tests nutzen einen Fake. Labels landen additiv in `meta.labels` –
+bestehende Labels, Titel und Notizen bleiben erhalten. Label-Sets kommen aus `labels.py`
+(Issue #63, JSON konfigurierbar). Bei Label `aufgabe` wird das angesprochene Repository
+erkannt (`meta.target_repo`) und `build_handoff()` liefert einen Übergabe-Text.
 """
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import time
+import unicodedata
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Protocol
+
+import numpy as np
 
 from .db import Database
 from .labels import LabelSet
@@ -53,6 +62,266 @@ class KeywordClassifier:
         return Classification(labels=labels, scores=scores, engine=self.engine)
 
 
+# --------------------------------------------------------------------------- Ziel-Repo
+# Ko-Familie: nackter Name genügt, Kanonisch ist enving/<name>.
+KNOWN_REPOS = {"koprotokoll": "enving/Koprotokoll", "kodiktat": "enving/kodiktat"}
+_OWNER_REPO = re.compile(r"\b([A-Za-z0-9][A-Za-z0-9_.-]{1,})/([A-Za-z0-9][A-Za-z0-9_.-]{2,})\b")
+
+
+def detect_repo(text: str) -> str | None:
+    """Angesprochenes Repository im Text finden: erst explizit ‚owner/repo‘, dann bekannte Namen."""
+    if not text:
+        return None
+    for m in _OWNER_REPO.finditer(text):
+        return f"{m.group(1)}/{m.group(2)}"
+    low = text.lower()
+    for name, full in KNOWN_REPOS.items():
+        if re.search(rf"(?<![\w]){re.escape(name)}(?![\w])", low):
+            return full
+    return None
+
+
+# ------------------------------------------------------------------ Lokales Modell (#61)
+# WordPiece-Modell, damit der Tokenizer ohne Zusatzpaket (tokenizers/sentencepiece) auskommt.
+CLASSIFIER_REPO = "Xenova/bert-base-multilingual-uncased"
+CLASSIFIER_FILES = ["onnx/model_quantized.onnx", "vocab.txt", "tokenizer_config.json", "config.json"]
+
+
+def ensure_classifier_model(models_dir: Path | str) -> Path:
+    """Klassifikationsmodell (BERT multilingual, ONNX quantized, CPU) nach <models_dir>/classifier laden."""
+    from huggingface_hub import snapshot_download
+
+    target = Path(models_dir) / "classifier"
+    snapshot_download(CLASSIFIER_REPO, allow_patterns=CLASSIFIER_FILES, local_dir=target)
+    return target
+
+
+class WordPieceTokenizer:
+    """Minimaler WordPiece-Tokenizer (BERT/e5) – nur stdlib, damit kein Zusatzpaket nötig ist."""
+
+    def __init__(self, vocab_path: Path | str, do_lower_case: bool = True, max_len: int = 256):
+        vocab: dict[str, int] = {}
+        for line in Path(vocab_path).read_text(encoding="utf-8").splitlines():
+            tok = line.strip()
+            if tok and tok not in vocab:
+                vocab[tok] = len(vocab)
+        self.vocab = vocab
+        self.do_lower_case = do_lower_case
+        self.max_len = max_len
+        self.cls_id = vocab.get("[CLS]", 101)
+        self.sep_id = vocab.get("[SEP]", 102)
+        self.pad_id = vocab.get("[PAD]", 0)
+        self.unk_id = vocab.get("[UNK]", 100)
+
+    def _basic_tokens(self, text: str) -> list[str]:
+        if self.do_lower_case:
+            text = text.lower()
+        out = []
+        for ch in text:
+            if ch.isspace() or unicodedata.category(ch).startswith("P"):
+                out.append(" ")
+            else:
+                out.append(ch)
+        return "".join(out).split()
+
+    def _wordpiece(self, token: str) -> list[str]:
+        if token in self.vocab:
+            return [token]
+        start, pieces = 0, []
+        while start < len(token):
+            end, cur = len(token), None
+            while start < end:
+                piece = token[start:end]
+                if start > 0:
+                    piece = "##" + piece
+                if piece in self.vocab:
+                    cur = piece
+                    break
+                end -= 1
+            if cur is None:
+                return ["[UNK]"]
+            pieces.append(cur)
+            start = end
+        return pieces
+
+    def encode_batch(self, texts: list[str], prefix: str = "query: "):
+        rows = []
+        for t in texts:
+            toks: list[str] = []
+            for bt in self._basic_tokens(prefix + t):
+                toks.extend(self._wordpiece(bt))
+            rows.append([self.cls_id] + [self.vocab.get(x, self.unk_id) for x in toks][: self.max_len - 2]
+                        + [self.sep_id])
+        width = max(len(r) for r in rows)
+        input_ids = np.zeros((len(rows), width), dtype=np.int64)
+        mask = np.zeros((len(rows), width), dtype=np.int64)
+        for i, r in enumerate(rows):
+            input_ids[i, : len(r)] = r
+            mask[i, : len(r)] = 1
+        return input_ids, mask
+
+
+class Embedder(Protocol):
+    def embed(self, texts: list[str], prefix: str = "query: ") -> np.ndarray: ...
+
+
+def _model_file(model_dir: Path | str) -> Path | None:
+    """ONNX-Gewichte finden – direkt im Ordner oder im HF-Snapshot-Layout unter onnx/."""
+    model_dir = Path(model_dir)
+    for cand in (model_dir / "onnx" / "model_quantized.onnx", model_dir / "model_quantized.onnx"):
+        if cand.exists():
+            return cand
+    return None
+
+
+class OnnxEmbedder:
+    """Embeddings per ONNX Runtime auf der CPU (Mean-Pooling, L2-normalisiert)."""
+
+    def __init__(self, model_dir: Path | str):
+        import onnxruntime as ort  # über onnx-asr/sherpa-onnx bereits installiert
+
+        model_dir = Path(model_dir)
+        onnx = _model_file(model_dir)
+        if onnx is None:
+            raise FileNotFoundError(f"Kein model_quantized.onnx unter {model_dir}")
+        self.sess = ort.InferenceSession(str(onnx), providers=["CPUExecutionProvider"])
+        self.names = {i.name for i in self.sess.get_inputs()}
+        cfg_path = model_dir / "tokenizer_config.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
+        self.tok = WordPieceTokenizer(model_dir / "vocab.txt",
+                                      do_lower_case=bool(cfg.get("do_lower_case", True)))
+
+    def embed(self, texts: list[str], prefix: str = "query: ") -> np.ndarray:
+        ids, mask = self.tok.encode_batch(texts, prefix=prefix)
+        feeds = {"input_ids": ids, "attention_mask": mask}
+        if "token_type_ids" in self.names:
+            feeds["token_type_ids"] = np.zeros_like(ids)
+        hidden = self.sess.run(None, feeds)[0]
+        m = mask[:, :, None].astype(np.float32)
+        pooled = (hidden * m).sum(1) / m.sum(1).clip(min=1)
+        return (pooled / np.linalg.norm(pooled, axis=1, keepdims=True)).astype(np.float32)
+
+
+class FewShotHead:
+    """Few-shot-Head: Softmax-Regression auf Embeddings – nur numpy, deterministisch (Start bei 0)."""
+
+    def __init__(self, labels: list[str]):
+        self.labels = list(labels)
+        self.W: np.ndarray | None = None
+        self.b: np.ndarray | None = None
+
+    def fit(self, X: np.ndarray, y: np.ndarray, iters: int = 400, lr: float = 0.3, l2: float = 1e-4):
+        k, d = len(self.labels), X.shape[1]
+        self.W = np.zeros((k, d), dtype=np.float64)
+        self.b = np.zeros(k, dtype=np.float64)
+        Y = np.eye(k, dtype=np.float64)[y]
+        for _ in range(iters):
+            Z = X @ self.W.T + self.b
+            Z -= Z.max(axis=1, keepdims=True)
+            P = np.exp(Z)
+            P /= P.sum(axis=1, keepdims=True)
+            G = (P - Y) / len(y)
+            self.W -= lr * (G.T @ X + l2 * self.W)
+            self.b -= lr * G.sum(axis=0)
+        return self
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        Z = X @ self.W.T + self.b
+        Z -= Z.max(axis=1, keepdims=True)
+        P = np.exp(Z)
+        return P / P.sum(axis=1, keepdims=True)
+
+
+class LocalModelClassifier:
+    """Lokaler Klassifizierer (Issue #61): ONNX-Embeddings + Few-shot-Head aus den Label-Beispielen.
+
+    Ohne Embedder (Modell nicht geladen) fällt er auf die Keyword-Heuristik zurück.
+    """
+
+    engine = "onnx-embedding+few-shot"
+
+    def __init__(self, embedder: Embedder | None = None):
+        self.embedder = embedder
+        self._heads: dict = {}
+
+    @classmethod
+    def default(cls, data_dir: Path | str) -> "LocalModelClassifier | None":
+        """Embedder bauen, wenn das Modell unter <data_dir>/models/classifier (oder Env) liegt."""
+        model_dir = Path(os.environ.get("KOPROTOKOLL_CLASSIFY_MODEL")
+                         or Path(data_dir) / "models" / "classifier")
+        if _model_file(model_dir) is None or not (model_dir / "vocab.txt").exists():
+            return None
+        try:
+            return cls(embedder=OnnxEmbedder(model_dir))
+        except Exception:
+            return None
+
+    def _head(self, label_set: LabelSet) -> FewShotHead | None:
+        key = (label_set.source,
+               tuple((l.name, l.description, tuple(l.examples)) for l in label_set.labels))
+        if key in self._heads:
+            return self._heads[key]
+        texts, ys = [], []
+        for i, label in enumerate(label_set.labels):
+            for t in [label.name, label.description, *label.examples]:
+                if t.strip():
+                    texts.append(t)
+                    ys.append(i)
+        if not texts:
+            return None
+        head = FewShotHead([l.name for l in label_set.labels])
+        head.fit(self.embedder.embed(texts), np.array(ys))
+        self._heads[key] = head
+        return head
+
+    def classify(self, text: str, label_set: LabelSet) -> Classification:
+        if self.embedder is None:
+            return KeywordClassifier().classify(text, label_set)
+        head = self._head(label_set)
+        if head is None:
+            return KeywordClassifier().classify(text, label_set)
+        proba = head.predict_proba(self.embedder.embed([text]))[0]
+        scores = {name: float(p) for name, p in zip(head.labels, proba)}
+        labels = sorted(name for name, score in scores.items() if score >= label_set.threshold)
+        return Classification(labels=labels, scores=scores, engine=self.engine)
+
+
+# --------------------------------------------------------------------------- Übergabe
+def build_handoff(db: Database, meeting_id: int, label_set: LabelSet) -> dict:
+    """Übergabe-Text auf Deutsch: Titel, Labels, erkanntes Ziel-Repo und Transkript-Auszug."""
+    meeting = db.get_meeting(meeting_id)
+    if meeting is None:
+        raise KeyError(meeting_id)
+    text = meeting_text(db, meeting_id)
+    meta = meeting.get("meta") or {}
+    classification = meta.get("classification") or {}
+    labels = meta.get("labels") or []
+    target_repo = meta.get("target_repo") or detect_repo(text)
+    title = meeting.get("title") or "Meeting"
+    preview = " ".join(s["text"] for s in db.get_segments(meeting_id)).strip()[:400]
+    lines = [
+        f"# Übergabe: {title}",
+        "",
+        f"- Labels: {', '.join(labels) if labels else '–'}",
+        f"- Ziel-Repo: {target_repo or 'nicht erkannt'}",
+    ]
+    if meta.get("target"):
+        lines.append(f"- Ziel (angesagt): {meta['target']}")
+    if classification:
+        top = max(classification.get("scores") or {None: 0.0}, key=lambda k: classification["scores"][k])
+        lines.append(f"- Klassifikation: {classification.get('engine', '?')}, "
+                     f"Top-Label {top} mit {classification['scores'].get(top, 0.0):.2f}")
+    if preview:
+        lines += ["", "## Auszug", "", preview]
+    lines += ["", "## Nächster Schritt", "",
+              (f"Aufgabe in {target_repo} anlegen bzw. Agenten übergeben."
+               if target_repo and "aufgabe" in labels else
+               "Kein Repo-Auftrag erkannt – als Notiz ablegen.")]
+    return {"meeting_id": meeting_id, "title": title, "labels": labels,
+            "target": meta.get("target"), "target_repo": target_repo,
+            "classification": classification, "markdown": "\n".join(lines)}
+
+
 def meeting_text(db: Database, meeting_id: int) -> str:
     """Klassifikationsgrundlage: Titel + Transkript."""
     meeting = db.get_meeting(meeting_id)
@@ -73,10 +342,13 @@ def classify_meeting(db: Database, meeting_id: int, classifier: Classifier,
     meeting = db.get_meeting(meeting_id)
     if meeting is None:
         raise KeyError(meeting_id)
-    result = classifier.classify(meeting_text(db, meeting_id), label_set)
+    text = meeting_text(db, meeting_id)
+    result = classifier.classify(text, label_set)
     known = {label.name for label in label_set.labels}
     labels = db.add_labels(meeting_id, [name for name in result.labels if name in known])
     current = db.get_meeting(meeting_id)
+    # Bei Label „aufgabe“ das angesprochene Repo merken (für Übergabe/Weiterleitung).
+    target_repo = detect_repo(text) if "aufgabe" in result.labels else None
     classification = {
         "engine": result.engine,
         "at": time.time(),
@@ -84,6 +356,11 @@ def classify_meeting(db: Database, meeting_id: int, classifier: Classifier,
         "threshold": label_set.threshold,
         "labels": result.labels,
         "scores": {name: round(score, 4) for name, score in result.scores.items()},
+        "target_repo": target_repo,
     }
-    db.update_meeting(meeting_id, meta={**current["meta"], "classification": classification})
-    return {"id": meeting_id, "labels": labels, "classification": classification}
+    meta = {**current["meta"], "classification": classification}
+    if target_repo:
+        meta["target_repo"] = target_repo
+    db.update_meeting(meeting_id, meta=meta)
+    return {"id": meeting_id, "labels": labels, "classification": classification,
+            "target_repo": target_repo}

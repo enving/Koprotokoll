@@ -20,6 +20,8 @@ def main() -> None:
     parser.add_argument("--language", choices=("auto", "de", "en"), help="Modus gezielt vorbereiten")
     parser.add_argument("--all-asr", action="store_true", help="auto/en und de vorbereiten")
     parser.add_argument("--asr-only", action="store_true", help="Sprechererkennung nicht herunterladen")
+    parser.add_argument("--classifier", action="store_true",
+                        help="Klassifikationsmodell (BERT multilingual ONNX, Issue #61) zusätzlich vorbereiten")
     args = parser.parse_args()
     s = Settings()
     s.ensure_dirs()
@@ -36,6 +38,10 @@ def main() -> None:
         print("Sprechererkennung …")
         seg, emb = ensure_diarization_models(s.models_dir)
         print(f"  {seg}\n  {emb}")
+    if args.classifier:
+        from koprotokoll.classify import ensure_classifier_model
+        print("Klassifikierer (Issue #61) …")
+        print(f"  {ensure_classifier_model(s.models_dir)}")
     print("Fertig.")
 
 

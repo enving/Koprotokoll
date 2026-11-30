@@ -35,7 +35,8 @@ from .capture import HardwareRecorder
 from .config import CALDAV_PRESETS, Settings, external_llm
 from .db import Database
 from .labels import LabelSet, LabelSetError, resolve_label_set
-from .classify import Classifier, KeywordClassifier, classify_meeting
+from .classify import (Classifier, KeywordClassifier, LocalModelClassifier, build_handoff,
+                      classify_meeting)
 from .drafts import draft_targets, open_draft, recap_eml
 from .events import EVENTS, EventBus
 from .export import export
@@ -277,7 +278,9 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
     if llm is None:
         llm = LLM(s)
     if classifier is None:
-        classifier = KeywordClassifier()
+        # Lokales ONNX-Modell (Issue #61), wenn unter <data_dir>/models/classifier vorhanden,
+        # sonst Keyword-Heuristik.
+        classifier = LocalModelClassifier.default(s.data_dir) or KeywordClassifier()
     events = EventBus(db)
     pipeline = Pipeline(db, s.media_dir, transcriber, diarizer, llm, events,
                         select_transcriber=None if custom_transcriber else select_transcriber,
@@ -928,6 +931,7 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             row = {k: m[k] for k in ("id", "title", "created_at", "duration", "status", "progress", "error")}
             row["preview"] = previews.get(m["id"], "")
             row["target"] = (m.get("meta") or {}).get("target")
+            row["target_repo"] = (m.get("meta") or {}).get("target_repo")
             row["labels"] = (m.get("meta") or {}).get("labels", [])
             out.append(row)
         return out
@@ -1061,6 +1065,7 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
                       if audio else None)
         m.pop("audio_path", None)
         m["labels"] = (m.get("meta") or {}).get("labels", [])
+        m["target_repo"] = (m.get("meta") or {}).get("target_repo")
         m["segments"] = db.get_segments(meeting_id)
         m["bookmarks"] = db.list_bookmarks(meeting_id)
         m["talk_time"] = talk_time(m["segments"])
@@ -1157,6 +1162,12 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         if m["status"] not in ("done", "error"):
             raise HTTPException(409, "Die Aufnahme wird noch verarbeitet. Bitte warten.")
         return classify_meeting(db, meeting_id, classifier, _label_set_or_400())
+
+    @api.get("/api/meetings/{meeting_id}/handoff", tags=["classification"])
+    def get_handoff(meeting_id: int):
+        """Übergabe-Text auf Deutsch – inkl. erkanntem Ziel-Repo, wenn ‚aufgabe‘ vergeben ist."""
+        meeting_or_404(meeting_id)
+        return build_handoff(db, meeting_id, _label_set_or_400())
 
     @api.post("/api/meetings/{meeting_id}/single-speaker")
     def single_speaker(meeting_id: int):
