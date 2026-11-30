@@ -123,6 +123,32 @@ def save_call_turn(path: Path, record: dict[str, object]) -> None:
         log.warning("Jarvis-Anruf: Wortmeldung konnte nicht gespeichert werden")
 
 
+def recent_call_history(settings, limit: int = 6) -> list[Exchange]:
+    """Letzte beantwortete Wortmeldungen aus den Mitschnitten als Verlauf.
+
+    30.11.: Tristan spricht durchgehend mit Jarvis — nach Seiten-Reload darf der Faden nicht
+    reißen („neue Unterhaltung, kein Kontext“). Greift, wenn der Client keinen Verlauf mitsendet.
+    """
+    calls_dir = settings.data_dir / "jarvis" / "calls"
+    out: list[Exchange] = []
+    try:
+        paths = sorted(calls_dir.glob("*.json"), reverse=True)
+    except OSError:
+        return out
+    for path in paths:
+        if len(out) >= limit:
+            break
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        question, answer = str(data.get("question", "")), str(data.get("answer", ""))
+        if question and answer:
+            out.append(Exchange(question=question[:1500], answer=answer[:1500]))
+    out.reverse()
+    return out
+
+
 def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
                 history: list[Exchange]) -> Iterator[str]:
     settings = llm.s
@@ -175,6 +201,8 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
                 yield event("audio", b64=base64.b64encode(ack_audio).decode("ascii"))
         except Exception:  # noqa: BLE001 – Ack ist best effort, die Antwort zählt
             log.warning("Jarvis-Anruf: Ack-Sprachausgabe fehlgeschlagen")
+        if not history:
+            history = recent_call_history(settings)
         conversation = "\n".join(f"Du: {turn.question}\nJarvis: {turn.answer}" for turn in history)
         user_text = f"{conversation}\n\nAktuelle Frage: {question}" if conversation else question
         context = (jarvis.build_context(settings.jarvis_context_cmd, settings.jarvis_timeout)

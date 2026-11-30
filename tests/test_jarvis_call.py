@@ -226,6 +226,24 @@ def test_anruf_reicht_t3_ergebnisse_in_den_kontext_und_antwortet_normal(tmp_path
     assert "CI ist grün." in seen[0]  # T3-Ergebnis landet im Prompt
 
 
+def test_anruf_nimmt_verlauf_aus_mitschnitten_wenn_client_keinen_sendet(tmp_path, monkeypatch):
+    # 30.11.: Tristan spricht durchgehend — nach Seiten-Reload (history="[]") soll der Verlauf
+    # aus den gespeicherten Mitschnitten kommen, nicht „neue Unterhaltung ohne Kontext“.
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True, jarvis_ref_audio=str(tmp_path / "stimme.wav"),
+                 jarvis_answer_cmd="cat", llm_enabled=True)
+    calls_dir = tmp_path / "jarvis" / "calls"
+    calls_dir.mkdir(parents=True)
+    (calls_dir / "20261130-140000-abc.json").write_text(json.dumps(
+        {"ts": 1, "question": "Wie ist der Stand bei PR 65?", "answer": "CI ist grün."}), encoding="utf-8")
+    monkeypatch.setattr(jarvis, "tts_speech_stream",
+                        lambda text, settings, out_path, append=False, on_chunk=None: out_path.write_bytes(b"x"))
+    with TestClient(create_app(s, transcriber=FakeTranscriber(), llm=LLM(s), background=False)) as client:
+        r = client.post("/api/jarvis/call",
+                        files={"file": ("meldung.wav", wav(), "audio/wav")}, data={"history": "[]"})
+    texts = "".join(e.get("text", "") for e in events(r.text))
+    assert "Wie ist der Stand bei PR 65?" in texts and "CI ist grün." in texts  # alter Verlauf im Prompt
+
+
 def test_anruf_systemprompt_verbietet_sarkasmus(tmp_path, monkeypatch):
     # 30.11.: Tristan fand Antworten teils sarkastisch („Das war ein Scherz, oder?“) —
     # der Anruf-Systemprompt muss Freundlichkeit festschreiben.
