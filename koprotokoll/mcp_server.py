@@ -76,5 +76,48 @@ def send_bot(meeting_url: str, title: str = "") -> dict:
     return _call("POST", "/api/bots", {"meeting_url": meeting_url, "title": title or None})
 
 
-def main() -> None:
-    server.run("stdio")
+@server.tool()
+def jarvis_auftrag(task: str, engine: str = "t3", project: str = "") -> dict:
+    """Arbeitsauftrag an Tristans Mac: startet sofort einen T3-Thread (engine "t3", Default)
+    oder einen headless Vibe-CLI-Lauf (engine "vibe") und gibt die Auftrags-ID zurück.
+    project ist ein optionales Arbeitsverzeichnis. Ergebnis später mit jarvis_auftrag_status abholen."""
+    body = {"task": task, "engine": engine}
+    if project:
+        body["project"] = project
+    return _call("POST", "/api/jarvis/task", body)
+
+
+@server.tool()
+def jarvis_auftrag_status(task_id: str) -> dict:
+    """Status und Ergebnis eines Auftrags aus jarvis_auftrag (status: running, completed,
+    failed, cancelled, error; result enthält den Abschlusstext)."""
+    return _call("GET", f"/api/jarvis/task/{task_id}")
+
+
+def main(http: bool = False, port: int = 8001) -> None:
+    if not http:
+        server.run("stdio")
+        return
+    # Streamable-HTTP für externe Agenten (z. B. Mistral Voice Agent als MCP-Connector über
+    # einen Tunnel). Nur Loopback; der Tunnel reicht die Anfragen mit X-Forwarded-For weiter.
+    # Auth: KOPROTOKOLL_MCP_KEY als Bearer — ohne gesetzte Variable nur lokaler Zugriff.
+    import uvicorn
+    from starlette.middleware.base import BaseHTTPMiddleware
+    from starlette.responses import JSONResponse
+
+    want = os.environ.get("KOPROTOKOLL_MCP_KEY", "")
+
+    class BearerAuth(BaseHTTPMiddleware):
+        async def dispatch(self, request, call_next):
+            # Authorization UND X-API-Key akzeptieren — Cloudflare-Quick-Tunnels (trycloudflare.com)
+            # lehnen Requests mit Authorization-Header ab (421), daher X-API-Key als Alternative.
+            got = (request.headers.get("authorization") == f"Bearer {want}"
+                   or request.headers.get("x-api-key") == want)
+            if want and not got:
+                return JSONResponse({"detail": "Token erforderlich (Authorization: Bearer … oder X-API-Key)"},
+                                    status_code=401)
+            return await call_next(request)
+
+    app = server.streamable_http_app()
+    app.add_middleware(BearerAuth)
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")

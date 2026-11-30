@@ -30,7 +30,11 @@ def main() -> None:
     tray = sub.add_parser("tray", help="Windows-Infobereich mit Alt-Doppeltipp starten")
     tray.add_argument("--port", type=int, default=8000)
     sub.add_parser("bot-login", help="Browser öffnen, um das Bot-Google-Konto anzumelden")
-    sub.add_parser("mcp", help="MCP-Server über stdio starten (nutzt KOPROTOKOLL_URL / KOPROTOKOLL_API_KEY)")
+    mcp = sub.add_parser("mcp", help="MCP-Server über stdio starten (nutzt KOPROTOKOLL_URL / KOPROTOKOLL_API_KEY)")
+    mcp.add_argument("--http", action="store_true",
+                     help="statt stdio: streamable HTTP auf 127.0.0.1 (für MCP-Connector über Tunnel; "
+                          "Auth über KOPROTOKOLL_MCP_KEY als Bearer)")
+    mcp.add_argument("--port", type=int, default=8001)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -61,7 +65,7 @@ def main() -> None:
     elif args.cmd == "mcp":
         from .mcp_server import main as mcp_main
 
-        mcp_main()
+        mcp_main(http=args.http, port=args.port)
     else:
         import uvicorn
 

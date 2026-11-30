@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import io
 import json
 import logging
@@ -341,13 +342,39 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         if m["status"] not in ("done", "error"):
             pipeline.submit(m["id"])
 
+    # MCP über streamable HTTP auf /mcp/ — für externe Agenten (z. B. Mistral Voice Agent als
+    # MCP-Connector hinter einem Tunnel). DNS-Rebinding-Schutz aus, weil der Host über den Tunnel
+    # nicht localhost ist; Auth läuft über die Middleware unten (gleiche Regeln wie /api).
+    from .mcp_server import server as mcp_server
+    from mcp.server.transport_security import TransportSecuritySettings
+    mcp_asgi = mcp_server.streamable_http_app(
+        streamable_http_path="/",
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        # Mounts bekommen kein eigenes Lifespan — den Session-Manager des MCP-Servers hier starten.
+        async with mcp_server.session_manager.run():
+            yield
+
     app = FastAPI(
         title="Koprotokoll API",
         description="Lokaler Meeting-Assistent: Bots, Transkripte (Parakeet), Zusammenfassungen, Suche, "
                     "Webhooks und Google-Integration. Authentifizierung: `Authorization: Bearer kp_…` "
-                    "(lokale Anfragen ohne Proxy brauchen keinen Schlüssel).",
+                    "(lokale Anfragen ohne Proxy brauchen keinen Schlüssel). MCP-Endpunkt: `/mcp/`.",
         version="2.0",
+        lifespan=lifespan,
     )
+
+    @app.middleware("http")
+    async def mcp_auth(request: Request, call_next):
+        if request.url.path.startswith("/mcp"):
+            try:
+                auth.require_auth(request)
+            except HTTPException as exc:
+                return JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
+                                    headers=getattr(exc, "headers", None))
+        return await call_next(request)
     app.state.db, app.state.pipeline, app.state.settings, app.state.capture = db, pipeline, s, capture
     app.state.speech_detector = speech_detector
     app.state.capture_request = {}
@@ -1710,6 +1737,7 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
 
     app.include_router(public)
     app.include_router(api)
+    app.mount("/mcp", mcp_asgi, name="mcp")
     app.mount("/", FreshStaticFiles(directory=STATIC, html=True), name="static")
     return app
 

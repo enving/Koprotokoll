@@ -27,39 +27,62 @@ Ergebnis (status + result) zurück an den Voice-Agenten
   Pfad-Scope — ein geleakter Key hat vollen API-Zugriff. Nicht weitergeben, nur im Voice-Agent
   hinterlegen, bei Missbrauch löschen (`DELETE /api/keys/{id}`).
 
-## Tool-Schema für den Voice-Agent
+## Tool-Schema für den Voice-Agent: MCP-Connector (empfohlen, aufgebaut 30.11.)
 
-Als Webhook-/HTTP-Tool im Mistral Studio anlegen ( Feldnamen an das Studio-Schema anpassen,
-URL und Key einsetzen — hier Platzhalter):
+Der Voice-Agent bekommt die Aufträge nicht als HTTP-Webhook, sondern als **MCP-Connector**:
+Koprotokoll serviert den MCP-Server (streamable HTTP) selbst auf `/mcp/` der Haupt-App —
+gleiche Auth wie `/api/…` (Bearer `kp_…`; lokal/tailnet ohne Key). Der Tunnel muss auf den
+Port der Haupt-App (8000) zeigen.
 
-```json
-{
-  "name": "jarvis_auftrag",
-  "description": "Startet einen Arbeitsauftrag auf Tristans Mac (T3-Thread oder Vibe-CLI-Lauf) und gibt sofort eine Auftrags-ID zurück. Ergebnis später mit jarvis_auftrag_status abholen.",
-  "method": "POST",
-  "url": "https://<public-url>/api/jarvis/task",
-  "headers": {
-    "Authorization": "Bearer kp_PLATZHALTER",
-    "Content-Type": "application/json"
-  },
-  "body": {
-    "task": "{{task}}",
-    "engine": "t3"
-  }
+```bash
+# Connector registrieren (Mistral API, MISTRAL_API_KEY):
+curl -X POST https://api.mistral.ai/v1/connectors \
+  -H "Authorization: Bearer $MISTRAL_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"name":"jarvis-mac","description":"Tristans Mac: Koprotokoll-MCP (Meetings + Jarvis-Aufträge als T3/Vibe-Tasks)",
+       "server":"https://<public-url>/mcp/","visibility":"private",
+       "auth_methods":[{"method_type":"bearer"}]}'
+# Bearer-Credentials hinterlegen (einmalig, Token liegt nur bei Mistral):
+#   SDK: client.beta.connectors.create_credentials(connector_id_or_name=<id>, consumer_scope="user",
+#         name="jarvis-voice-agent", is_default=True, credentials={"bearer_token": "kp_…"})
+# Tools prüfen: client.beta.connectors.list_tools(connector_id_or_name=<id>, refresh=True)
+#   -> list_meetings, search_meetings, get_summary, get_transcript, ask_meeting, send_bot,
+#      jarvis_auftrag, jarvis_auftrag_status
+```
+
+Die beiden Jarvis-Tools (in `koprotokoll/mcp_server.py`):
+
+| Tool | Macht |
+|---|---|
+| `jarvis_auftrag(task, engine="t3"\|"vibe", project="")` | POST `/api/jarvis/task` → sofort `{"id", "status": "running", …}` |
+| `jarvis_auftrag_status(task_id)` | GET `/api/jarvis/task/{id}` → `status` + `result` |
+
+**Voice-Agent anlegen** (Studio oder `client.audio.agents.create`):
+
+```python
+configuration = {
+    "llm": {"model": "mistral-small-latest"},
+    "tts": {"voice_id": "<eigene Klon-Stimme, z. B. Tristan-neu>"},
+    "turn": {"allow_interruptions": True},
+    "instructions": "Du bist Jarvis, Tristans persönlicher Assistent. Antworte kurz, freundlich, "
+                    "auf Deutsch. Für Handlungen außerhalb des Gesprächs: Tool jarvis_auftrag mit "
+                    "klarer Aufgabe aufrufen, Start mit Auftrags-ID bestätigen, Ergebnis später "
+                    "mit jarvis_auftrag_status abholen und in einem Satz zusammenfassen.",
+    "tools": [{"type": "connector", "connector_id": "<connector-id>"}],
 }
 ```
 
-Zugehöriges Status-Tool:
+Aufgebaut am 30.11.2026: Connector `jarvis_mac_e14d` (id `01a22d8b-…`), Agent „Jarvis (lokal)“
+(id `01a22d8e-…`, v1, tts = Stimme „Tristan-neu“). Smoke-Test: `call_tool jarvis_auftrag` →
+T3-Thread auf dem Mac → `completed`, result „ok“.
 
-```json
-{
-  "name": "jarvis_auftrag_status",
-  "description": "Liefert status (running/completed/failed/…) und result eines Auftrags von jarvis_auftrag.",
-  "method": "GET",
-  "url": "https://<public-url>/api/jarvis/task/{{task_id}}",
-  "headers": { "Authorization": "Bearer kp_PLATZHALTER" }
-}
-```
+**Alternativ ohne MCP:** Nur-REST über `POST /api/jarvis/task` (Webhook-Tool mit
+`Authorization: Bearer kp_…`) — siehe API-Abschnitt unten. MCP ist vorzuziehen, weil der Agent
+Status-Abfragen und Folge-Tools sauber über ein Protokoll bekommt.
+
+Caveat Tunnel: Quick Tunnels (`trycloudflare.com`) sind vergänglich (neue URL je Neustart) und
+ignorieren MCP's DNS-Rebinding-Schutz — deshalb hängt `/mcp/` an der Haupt-App und die
+Rebinding-Prüfung ist dort abgeschaltet (Auth über Key bleibt). Für Dauerbetrieb besser einen
+festen Hostnamen im benannten Tunnel (z. B. `*.holladiewaldfee.party`) auf Port 8000 legen.
 
 ## System-Prompt-Vorschlag (Deutsch)
 
