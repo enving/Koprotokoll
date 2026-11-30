@@ -113,6 +113,10 @@ class Settings:
     # Embedding-Kosinus gegen die Referenzstimme (jarvis_ref_audio), darunter wird ignoriert.
     jarvis_speaker_check: bool = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_SPEAKER_CHECK", "1") == "1")
     jarvis_speaker_threshold: float = field(default_factory=lambda: float(_env("KOPROTOKOLL_JARVIS_SPEAKER_THRESHOLD", "0.35")))
+    # Gesprochenes Lebenszeichen („Einen Moment …“) im Anruf erst, wenn die Antwort länger
+    # dauert als diese Schwelle in Sekunden (30.11.: davor lief der Ack vor JEDER Wortmeldung,
+    # auch vor „Was ist zwei plus zwei?“). 0 = immer sofort wie früher.
+    jarvis_ack_delay: float = field(default_factory=lambda: max(0.0, float(_env("KOPROTOKOLL_JARVIS_ACK_DELAY", "4"))))
 
     # Google-Integration (Kalender + Gmail) – OAuth-Client aus der Google Cloud Console.
     google_client_id: str = field(default_factory=lambda: _env("KOPROTOKOLL_GOOGLE_CLIENT_ID", ""))

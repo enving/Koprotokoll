@@ -8,10 +8,12 @@ from contextlib import closing, suppress
 from io import BytesIO
 import json
 import logging
+import queue
 import re
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import time
 import uuid
 from typing import Annotated
@@ -27,7 +29,7 @@ from .transcriptions import transcribe_upload
 
 log = logging.getLogger(__name__)
 MAX_AUDIO_BYTES = 6 * 1024 * 1024
-# Gesprochenes Lebenszeichen direkt nach der Frage (siehe call_events).
+# Gesprochenes Lebenszeichen, erst wenn die Antwort länger dauert (siehe call_events).
 ACK_TEXT = "Einen Moment, ich schaue mir das an."
 
 
@@ -272,6 +274,7 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
     call_path: Path | None = None
     record: dict[str, object] = {}
     answer_text = ""
+    stop = threading.Event()  # GeneratorExit: Producer-Thread der Antwortvorbereitung stoppen
     try:
         # Leise Aufnahmen (AirPods-Pegel teils 0.005) normalisieren, sonst transkribiert das
         # ASR Murks (30.11.). Sprechercheck läuft auf denselben normalisierten Daten.
@@ -331,83 +334,120 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
         except (wave.Error, EOFError):
             pass
         yield event("question", text=question)
-        # Sofortiges Lebenszeichen, während die Antwort rechnet (LLM/Harness dauert Sekunden
-        # bis über eine Minute) — sonst wirkt der Anruf tot. 29.11.: Tristan wartete ~1 min
-        # ohne jede Rückmeldung. Ack als eigener Event, landet nicht im Antwort-Verlauf.
-        yield event("ack", text=ACK_TEXT)
-        try:
-            ack_path = tmp_root / f"ack-{uuid.uuid4().hex[:8]}.wav"
-            jarvis.tts_speech_stream(ACK_TEXT, settings, ack_path)
-            condition_wav(ack_path)
-            ack_audio = ack_path.read_bytes()
-            ack_path.unlink(missing_ok=True)
-            if ack_audio:
-                yield event("audio", b64=base64.b64encode(ack_audio).decode("ascii"))
-        except Exception:  # noqa: BLE001 – Ack ist best effort, die Antwort zählt
-            log.warning("Jarvis-Anruf: Ack-Sprachausgabe fehlgeschlagen")
         if not history:
             history = recent_call_history(settings, session)
         conversation = "\n".join(f"Du: {turn.question}\nJarvis: {turn.answer}" for turn in history)
         user_text = f"{conversation}\n\nAktuelle Frage: {question}" if conversation else question
-        # Ein lokales Antwortkommando erhält weiterhin seinen konfigurierten Kontext.
-        # Im Modellpfad entscheidet dieselbe Einordnung über Wissensabruf und Delegation.
-        route = jarvis_t3.TurnRoute(needs_context=bool(settings.call_answer_cmd))
-        if settings.llm_enabled and (settings.jarvis_call_t3 or
-                                    (settings.jarvis_context_cmd and not settings.call_answer_cmd)):
-            route = jarvis_t3.route_turn(llm, question, conversation, allow_tasks=settings.jarvis_call_t3)
-        delegated: list[dict] = []
-        context = ""
-        if settings.jarvis_call_t3 and route.tasks:
-            delegated = jarvis_t3.delegate(settings, route.tasks)
-            record["route"] = "delegate"
-            record["t3"] = [{"id": e["id"], "title": e["title"], "status": e["status"]}
-                            for e in delegated]
-            save_call_turn(call_path, record)
-        elif route.clarification:
-            record["route"] = "clarify"
-        else:
-            record["route"] = "answer"
-            if route.needs_context and settings.jarvis_context_cmd:
-                context = jarvis.build_context(settings.jarvis_context_cmd, settings.jarvis_timeout)
-            record["knowledge_context"] = bool(context)
-            if settings.jarvis_call_t3:
-                results = jarvis_t3.results_text(jarvis_t3.collect_results(settings))
-                context = "\n\n".join(part for part in (context, results) if part)
-        # Spoken-Style-Hinweis steht in der Nachricht selbst, damit auch der Harness
-        # (KOPROTOKOLL_JARVIS_ANSWER_CMD, bekommt die Nachricht auf stdin) Klartext liefert.
-        message = jarvis.SPEAK_PROMPT + "\n\n" + jarvis.build_user_message(user_text, context)
 
+        # Antwort sofort im Hintergrund vorbereiten; das gesprochene Lebenszeichen erst, wenn
+        # sie länger dauert (30.11.: davor lief der Ack vor JEDER Wortmeldung — auch vor
+        # „Was ist zwei plus zwei?“ — und die Antwort rechnete erst danach). 29.11. blieb es
+        # ohne Ack teils ~1 min still. Schwelle: KOPROTOKOLL_JARVIS_ACK_DELAY (0 = immer sofort).
+        work: queue.Queue[tuple[str, str]] = queue.Queue()
+        record_lock = threading.Lock()
+
+        def note(**fields):
+            with record_lock:
+                record.update(fields)
+                save_call_turn(call_path, record)
+
+        def produce():
+            try:
+                # Ein lokales Antwortkommando erhält weiterhin seinen konfigurierten Kontext.
+                # Im Modellpfad entscheidet dieselbe Einordnung über Wissensabruf und Delegation.
+                route = jarvis_t3.TurnRoute(needs_context=bool(settings.call_answer_cmd))
+                if settings.llm_enabled and (settings.jarvis_call_t3 or
+                                            (settings.jarvis_context_cmd and not settings.call_answer_cmd)):
+                    route = jarvis_t3.route_turn(llm, question, conversation,
+                                                 allow_tasks=settings.jarvis_call_t3)
+                delegated: list[dict] = []
+                context = ""
+                if settings.jarvis_call_t3 and route.tasks:
+                    delegated = jarvis_t3.delegate(settings, route.tasks)
+                    note(route="delegate",
+                         t3=[{"id": e["id"], "title": e["title"], "status": e["status"]}
+                             for e in delegated])
+                elif route.clarification:
+                    note(route="clarify")
+                else:
+                    note(route="answer")
+                    if route.needs_context and settings.jarvis_context_cmd:
+                        context = jarvis.build_context(settings.jarvis_context_cmd, settings.jarvis_timeout)
+                    note(knowledge_context=bool(context))
+                    if settings.jarvis_call_t3:
+                        results = jarvis_t3.results_text(jarvis_t3.collect_results(settings))
+                        context = "\n\n".join(part for part in (context, results) if part)
+                # Spoken-Style-Hinweis steht in der Nachricht selbst, damit auch der Harness
+                # (KOPROTOKOLL_JARVIS_ANSWER_CMD, bekommt die Nachricht auf stdin) Klartext liefert.
+                message = jarvis.SPEAK_PROMPT + "\n\n" + jarvis.build_user_message(user_text, context)
+
+                def answer_stream():
+                    if route.clarification:
+                        yield route.clarification
+                    elif route.reply and not context and not settings.call_answer_cmd:
+                        note(route="short_reply")
+                        yield route.reply
+                    elif delegated:
+                        started = [e for e in delegated if e["id"]]
+                        if started:
+                            n = len(started)
+                            titles = "; ".join(e["title"] for e in started)
+                            unit = "Auftrag" if n == 1 else "Aufträge"
+                            yield f"Ich habe {n} {unit} an T3 übergeben: {titles}. "
+                        failed = [e["title"] for e in delegated if not e["id"]]
+                        if failed:
+                            yield "Für folgende Aufträge fehlt die Startbestätigung: " + "; ".join(failed) + "."
+                    else:
+                        yield from call_sentences(llm, message)
+
+                with closing(answer_stream()) as sentences:
+                    for sentence in sentences:
+                        if stop.is_set():
+                            return
+                        work.put(("text", sentence))
+                work.put(("end", ""))
+            except Exception as exc:  # noqa: BLE001 – keine Providerdetails an den Browser
+                log.warning("Jarvis-Anruf: Antwortvorbereitung fehlgeschlagen (%s)", type(exc).__name__)
+                work.put(("error", ""))
+
+        threading.Thread(target=produce, daemon=True).start()
+
+        acked = False
+        answered = False
+        deadline = time.monotonic() + max(0.0, settings.jarvis_ack_delay)
         with TemporaryDirectory(prefix="anruf-", dir=tmp_root) as tmp:
             audio_path = Path(tmp) / "antwort"
             voice_failed = False
-
-            def answer_stream():
-                if route.clarification:
-                    yield route.clarification
-                elif route.reply and not context and not settings.call_answer_cmd:
-                    record["route"] = "short_reply"
-                    yield route.reply
-                elif delegated:
-                    started = [e for e in delegated if e["id"]]
-                    if started:
-                        n = len(started)
-                        titles = "; ".join(e["title"] for e in started)
-                        unit = "Auftrag" if n == 1 else "Aufträge"
-                        yield f"Ich habe {n} {unit} an T3 übergeben: {titles}. "
-                    failed = [e["title"] for e in delegated if not e["id"]]
-                    if failed:
-                        yield "Für folgende Aufträge fehlt die Startbestätigung: " + "; ".join(failed) + "."
-                else:
-                    yield from call_sentences(llm, message)
-
-            with closing(answer_stream()) as sentences:
-                for sentence in sentences:
-                    answer_text += sentence
-                    yield event("text", text=sentence)
+            while True:
+                timeout = None
+                if not acked and not answered:
+                    timeout = max(0.0, deadline - time.monotonic())
+                try:
+                    kind, payload = work.get(timeout=timeout)
+                except queue.Empty:
+                    # Erste Antwort kam nicht rechtzeitig → Lebenszeichen nachreichen.
+                    # Ack als eigener Event, landet nicht im Antwort-Verlauf.
+                    acked = True
+                    yield event("ack", text=ACK_TEXT)
+                    try:
+                        ack_path = tmp_root / f"ack-{uuid.uuid4().hex[:8]}.wav"
+                        jarvis.tts_speech_stream(ACK_TEXT, settings, ack_path)
+                        condition_wav(ack_path)
+                        ack_audio = ack_path.read_bytes()
+                        ack_path.unlink(missing_ok=True)
+                        if ack_audio:
+                            yield event("audio", b64=base64.b64encode(ack_audio).decode("ascii"))
+                    except Exception:  # noqa: BLE001 – Ack ist best effort, die Antwort zählt
+                        log.warning("Jarvis-Anruf: Ack-Sprachausgabe fehlgeschlagen")
+                    continue
+                if kind == "text":
+                    answered = True
+                    answer_text += payload
+                    yield event("text", text=payload)
                     if voice_failed:
                         continue
                     try:
-                        jarvis.tts_speech_stream(speech_text(sentence), settings, audio_path)
+                        jarvis.tts_speech_stream(speech_text(payload), settings, audio_path)
                         condition_wav(audio_path)
                         audio = audio_path.read_bytes()
                         if not audio:
@@ -418,19 +458,22 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
                         yield event("warning", message="Die Sprachausgabe ist gerade nicht erreichbar.")
                     else:
                         yield event("audio", b64=base64.b64encode(audio).decode("ascii"))
+                elif kind == "end":
+                    break
+                else:  # Producer hat aufgegeben — outer handler meldet den Fehler ohne Details
+                    raise RuntimeError("Antwortvorbereitung fehlgeschlagen")
             if answer_text:
-                record["answer"] = answer_text
-                save_call_turn(call_path, record)
+                note(answer=answer_text)
                 yield event("done")
             else:
-                record["outcome"] = "empty_answer"
-                save_call_turn(call_path, record)
+                note(outcome="empty_answer")
                 log.warning("Jarvis-Anruf: leere Antwort, der Antwort-Stream lieferte keinen Text")
                 yield event("error", message="Jarvis hat keine Antwort geliefert.")
     except GeneratorExit:
         # Client-Abbruch (Auflegen, Barge-in, Seitenwechsel): Starlette beendet den Generator
         # per GeneratorExit am Yield — ohne Handler bliebe der Abbruch im Log unsichtbar und
         # der Mitschnitt unmarkiert (Befund Anruf 29.11., 22:03:07).
+        stop.set()  # Producer-Thread der Antwortvorbereitung nicht weiterlaufen lassen
         if call_path is not None:
             if answer_text:
                 record["answer"] = answer_text

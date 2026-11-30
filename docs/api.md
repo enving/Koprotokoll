@@ -535,7 +535,9 @@ Wortmeldung als kurzes Mono-WAV (16 Bit, bis 30 s) an `POST /api/jarvis/call`
 während sie entsteht. Der Startklick gibt das Audioelement für das Gespräch frei.
 Beim Dazwischenreden stoppt der Browser den laufenden Ton und
 verwirft gepufferte Sätze dieser Antwort. Die Antwort kommt als SSE-Ereignisstrom mit
-`question` (erkannte Frage, Feld `text`), `ack` (kurze Empfangsbestätigung, Feld `text`), `text` (Antwortsatz,
+`question` (erkannte Frage, Feld `text`), `ack` (kurze Empfangsbestätigung, Feld `text` — erst,
+wenn die Antwort länger dauert als `KOPROTOKOLL_JARVIS_ACK_DELAY` Sekunden, Default 4; 0 = immer
+sofort), `text` (Antwortsatz,
 Feld `text`), `audio` (WAV des Satzes, base64, Feld `b64`), `warning` (TTS gerade nicht
 erreichbar — Text bleibt lesbar), `error` (deutsche Meldung ohne Details) und `done`.
 **Transkription:** Der Anruf erzwingt Deutsch (`de`/Primeline), wenn `KOPROTOKOLL_ASR_LANGUAGE=auto`

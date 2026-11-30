@@ -55,10 +55,11 @@ def test_speech_text_strippt_markdown_fuer_die_stimme():
 
 
 def test_vad_pause_darf_denkpausen_nicht_abschneiden():
-    # 29.11.: Tristan wurde mitten im Satz abgeschnitten (Luft holen) — Pause bewusst lang.
+    # 29.11.: Tristan wurde mitten im Satz abgeschnitten (Luft holen) — Pause bewusst großzügig,
+    # aber nicht mehr 2,2 s (30.11.: addiert sich spürbar vor jeder Antwort).
     import koprotokoll
     js = (Path(koprotokoll.__file__).parent / "static" / "call.js").read_text()
-    assert "endMs: 2200" in js
+    assert "endMs: 1500" in js
 
 
 def test_barge_in_und_sofort_ack_im_client_verankert():
@@ -491,13 +492,47 @@ def test_wortmeldung_liefert_frage_saetze_und_audio(tmp_path, monkeypatch):
     assert r.status_code == 200
     ev = events(r.text)
     assert ev[0]["type"] == "question" and "Guten Morgen" in ev[0]["text"]
-    # Sofortiges Lebenszeichen direkt nach der Frage, dann erst die Antwort-Sätze.
+    # Schnelle Antwort: kein Ack dazwischen — der Ack kommt nur, wenn die Antwort länger
+    # dauert (30.11.: vorher lief er vor JEDER Wortmeldung).
+    assert [e["type"] for e in ev] == ["question", "text", "audio", "text", "audio", "done"]
+    assert ev[1]["text"] == "Hallo Welt. "
+    assert base64.b64decode(ev[2]["b64"]) == b"AUDIO:Hallo Welt."  # TTS bekommt speech_text (ohne Leerzeichen am Ende)
+    assert ev[3]["text"] == "Fertig."
+
+
+def test_ack_kommt_erst_wenn_die_antwort_laenger_dauert(tmp_path, monkeypatch):
+    # 30.11.: Antwort startet sofort im Hintergrund; das Lebenszeichen („Einen Moment …“) wird
+    # erst nach KOPROTOKOLL_JARVIS_ACK_DELAY nachgereicht, wenn bis dahin kein Satz da ist.
+    import time as time_mod
+
+    def slow_answer(*args, **kwargs):
+        time_mod.sleep(0.4)
+        return "Langsame Antwort. Fertig."
+
+    monkeypatch.setattr(jarvis, "command_answer", slow_answer)
+
+    def fake_tts(text, settings, out_path, append=False, on_chunk=None):
+        out_path.write_bytes(("AUDIO:" + text).encode())
+        return out_path
+
+    monkeypatch.setattr(jarvis, "tts_speech_stream", fake_tts)
+    with make_client(tmp_path, jarvis_ack_delay=0.05) as client:
+        r = client.post("/api/jarvis/call",
+                        files={"file": ("meldung.wav", wav(), "audio/wav")},
+                        data={"history": "[]"})
+    ev = events(r.text)
     assert [e["type"] for e in ev] == ["question", "ack", "audio", "text", "audio", "text", "audio", "done"]
     assert ev[1]["text"] == ACK_TEXT
     assert base64.b64decode(ev[2]["b64"]) == ("AUDIO:" + ACK_TEXT).encode()
-    assert ev[3]["text"] == "Hallo Welt. "
-    assert base64.b64decode(ev[4]["b64"]) == b"AUDIO:Hallo Welt."  # TTS bekommt speech_text (ohne Leerzeichen am Ende)
-    assert ev[5]["text"] == "Fertig."
+    assert ev[3]["text"] == "Langsame Antwort. "
+
+
+def test_ack_schwelle_ueber_env_konfigurierbar(tmp_path, monkeypatch):
+    monkeypatch.setenv("KOPROTOKOLL_JARVIS_ACK_DELAY", "2.5")
+    s = Settings(data_dir=tmp_path)
+    assert s.jarvis_ack_delay == 2.5
+    monkeypatch.setenv("KOPROTOKOLL_JARVIS_ACK_DELAY", "-3")
+    assert Settings(data_dir=tmp_path).jarvis_ack_delay == 0.0  # nie negativ
 
 
 def test_verlauf_geht_in_die_frage_ein(tmp_path, monkeypatch):
@@ -530,10 +565,10 @@ def test_sprachausfall_laesst_textantwort_lesbar(tmp_path, monkeypatch):
                         data={"history": "[]"})
     ev = events(r.text)
     # Nach dem ersten Sprachfehler folgen weitere Sätze ohne erneute Warnung.
-    # Ack-Event kommt trotzdem (nur ohne Audio, TTS ist kaputt).
-    assert [e["type"] for e in ev] == ["question", "ack", "text", "warning", "text", "done"]
-    assert ev[4]["text"] == "Fertig."
-    assert "nicht erreichbar" in ev[3]["message"]
+    # Schnelle Antwort, also kein Ack; bei kaputtem TTS käme er als Text-Event trotzdem.
+    assert [e["type"] for e in ev] == ["question", "text", "warning", "text", "done"]
+    assert ev[3]["text"] == "Fertig."
+    assert "nicht erreichbar" in ev[2]["message"]
 
 
 def test_unerwarteter_fehler_nennt_keine_details(tmp_path, monkeypatch):
