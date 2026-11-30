@@ -111,6 +111,8 @@ def test_anruf_hat_warteschlange_statt_abbruch_in_denkphase():
     speak_block = js.split('state === "speak"', 1)[1].split('state === "capture"', 1)[0]
     assert "stopSpeaking(true)" in speak_block  # Barge-in während der Wiedergabe bleibt
     assert "Warteschlange" in js                # Status zeigt die Warteschlange an
+    assert "function vadStart()" in js          # 30.11. AirPods: Schwelle relativ zum Ruhepegel
+    assert "noiseAvg" in js                     # sonst ging bei AirPods-Pegel kein POST mehr raus
 
 
 def test_zwei_anrufe_gleichzeitig_laufen_parallel(tmp_path, monkeypatch):
@@ -146,6 +148,64 @@ def test_zwei_anrufe_gleichzeitig_laufen_parallel(tmp_path, monkeypatch):
     assert elapsed < 1.5  # seriell wären es mindestens 1,6 s
     calls = list((tmp_path / "jarvis" / "calls").glob("*.json"))
     assert len(calls) == 2 and all(json.loads(c.read_text())["answer"] == "Fertig. " for c in calls)
+
+
+def test_anruf_delegiert_auftraege_an_t3_threads(tmp_path, monkeypatch):
+    # 30.11.: Aufträge aus der Wortmeldung werden als eigene T3-Threads gestartet; die
+    # gesprochene Antwort bestätigt sofort (kein minutenlanges Warten), der Mitschnitt
+    # vermerkt die Thread-IDs.
+    from koprotokoll import jarvis_t3
+
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True, jarvis_ref_audio=str(tmp_path / "stimme.wav"),
+                 jarvis_answer_cmd="", llm_enabled=True, jarvis_call_t3=True,
+                 jarvis_workdir=str(tmp_path), jarvis_t3_bin="t3")
+    monkeypatch.setattr(jarvis_t3, "classify_tasks", lambda llm, msg: ["Prüfe PR #65", "Installiere Plugin"])
+    monkeypatch.setattr(jarvis_t3, "collect_results", lambda settings: [])
+
+    def fake_delegate(settings, tasks):
+        return [{"id": f"tid-{i}", "title": t[:30], "task": t, "reported": False,
+                 "status": "running", "result": ""} for i, t in enumerate(tasks)]
+
+    monkeypatch.setattr(jarvis_t3, "delegate", fake_delegate)
+    monkeypatch.setattr(jarvis, "tts_speech_stream",
+                        lambda text, settings, out_path, append=False, on_chunk=None: out_path.write_bytes(b"x"))
+    with TestClient(create_app(s, transcriber=FakeTranscriber(), llm=LLM(s), background=False)) as client:
+        r = client.post("/api/jarvis/call",
+                        files={"file": ("meldung.wav", wav(), "audio/wav")}, data={"history": "[]"})
+        saved, = client.get("/api/jarvis/calls").json()["calls"]
+        detail = client.get(f"/api/jarvis/calls/{saved['name']}").json()
+    ev = events(r.text)
+    texts = "".join(e.get("text", "") for e in ev)
+    assert "2 Aufträge" in texts and "T3" in texts
+    assert ev[-1]["type"] == "done"
+    assert detail["t3"][0]["id"] == "tid-0" and detail["t3"][1]["id"] == "tid-1"
+
+
+def test_anruf_reicht_t3_ergebnisse_in_den_kontext_und_antwortet_normal(tmp_path, monkeypatch):
+    # Keine neuen Aufträge → normaler LLM-Pfad, aber fertige T3-Ergebnisse hängen am Kontext.
+    from koprotokoll import jarvis_t3
+
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True, jarvis_ref_audio=str(tmp_path / "stimme.wav"),
+                 jarvis_answer_cmd="", llm_enabled=True, jarvis_call_t3=True,
+                 jarvis_workdir=str(tmp_path), jarvis_t3_bin="t3")
+    monkeypatch.setattr(jarvis_t3, "classify_tasks", lambda llm, msg: [])
+    monkeypatch.setattr(jarvis_t3, "collect_results",
+                        lambda settings: [{"title": "PR-Check", "result": "CI ist grün."}])
+    seen = []
+
+    def fake_chat(llm, system, user):
+        seen.append(user)
+        yield "Alles erledigt. "
+
+    monkeypatch.setattr(jarvis, "chat_stream", fake_chat)
+    monkeypatch.setattr(jarvis, "tts_speech_stream",
+                        lambda text, settings, out_path, append=False, on_chunk=None: out_path.write_bytes(b"x"))
+    monkeypatch.setattr("koprotokoll.jarvis_call.condition_wav", lambda _: None)
+    with TestClient(create_app(s, transcriber=FakeTranscriber(), llm=LLM(s), background=False)) as client:
+        r = client.post("/api/jarvis/call",
+                        files={"file": ("meldung.wav", wav(), "audio/wav")}, data={"history": "[]"})
+    assert events(r.text)[-1]["type"] == "done"
+    assert "CI ist grün." in seen[0]  # T3-Ergebnis landet im Prompt
 
 
 def test_condition_wav_macht_leise_stimme_lauter(tmp_path):

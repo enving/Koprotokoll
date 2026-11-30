@@ -20,6 +20,7 @@ import wave
 from pydantic import BaseModel, Field, TypeAdapter
 
 from . import jarvis
+from . import jarvis_t3
 from .speech import Transcriber
 from .summarize import LLM
 from .transcriptions import transcribe_upload
@@ -156,6 +157,19 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
         user_text = f"{conversation}\n\nAktuelle Frage: {question}" if conversation else question
         context = (jarvis.build_context(settings.jarvis_context_cmd, settings.jarvis_timeout)
                    if settings.jarvis_context_cmd else "")
+        # T3-Delegation (30.11.): fertige Thread-Ergebnisse in den Kontext heben, dann die
+        # Wortmeldung in Aufträge zerlegen und als eigene Threads starten.
+        delegated: list[dict] = []
+        if settings.jarvis_call_t3:
+            results = jarvis_t3.results_text(jarvis_t3.collect_results(settings))
+            if results:
+                context = f"{context}\n\n{results}" if context else results
+            tasks = jarvis_t3.classify_tasks(llm, question)
+            if tasks:
+                delegated = jarvis_t3.delegate(settings, tasks)
+                record["t3"] = [{"id": e["id"], "title": e["title"], "status": e["status"]}
+                               for e in delegated]
+                save_call_turn(call_path, record)
         # Spoken-Style-Hinweis steht in der Nachricht selbst, damit auch der Harness
         # (KOPROTOKOLL_JARVIS_ANSWER_CMD, bekommt die Nachricht auf stdin) Klartext liefert.
         message = jarvis.SPEAK_PROMPT + "\n\n" + jarvis.build_user_message(user_text, context)
@@ -163,7 +177,19 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
         with TemporaryDirectory(prefix="anruf-", dir=tmp_root) as tmp:
             audio_path = Path(tmp) / "antwort"
             voice_failed = False
-            with closing(call_sentences(llm, message)) as sentences:
+
+            def answer_stream():
+                if delegated:
+                    # Delegiert: sofort bestätigen, statt minutenlang zu warten.
+                    n = len(delegated)
+                    titles = "; ".join(e["title"] for e in delegated)
+                    w = "Auftrag" if n == 1 else "Aufträge"
+                    yield (f"Alles klar, ich habe {n} {w} an T3 übergeben: {titles}. "
+                           "Die Ergebnisse hole ich ins Gespräch zurück, sobald sie da sind.")
+                else:
+                    yield from call_sentences(llm, message)
+
+            with closing(answer_stream()) as sentences:
                 for sentence in sentences:
                     answer_text += sentence
                     yield event("text", text=sentence)

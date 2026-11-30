@@ -43,6 +43,7 @@ let wakeLock = null;
 let ready = false;
 let pending = [];              // Warteschlange fertiger Wortmeldungen (30.11.: mehrere auf einmal)
 let turnBusy = false;          // läuft gerade eine Antwort?
+let noiseAvg = 0;              // geschätzter Ruhepegel (EMA) — AirPods liefern anderen Pegel als das eingebaute Mikrofon
 
 function apiKey() { try { return localStorage.getItem(KEY_STORE) || ""; } catch { return ""; } }
 
@@ -180,6 +181,13 @@ function rms(block) {
   return Math.sqrt(sum / block.length);
 }
 
+// Sprechbeginn-Schwelle relativ zum gemessenen Ruhepegel: 30.11. mit AirPods kam kein
+// POST mehr an — der AirPods-Mikrofonpegel liegt unter der festen Schwelle, die VAD
+// erkannte keine Sprache und schickte nichts.
+function vadStart() {
+  return Math.max(VAD.start, noiseAvg * 3.5);
+}
+
 function onAudio(block) {
   const level = rms(block);
   const now = performance.now();
@@ -187,14 +195,13 @@ function onAudio(block) {
   const keep = Math.ceil(VAD.preRollMs / (block.length / audioCtx.sampleRate * 1000));
   while (ring.length > keep + 1) ring.shift();
 
-  if (state === "listen") {
-    loudRun = level >= VAD.start ? loudRun + 1 : 0;
-    if (loudRun >= VAD.startFrames) startCapture(now);
-  } else if (state === "think") {
-    // Wartet auf die Antwort: Reden wird NICHT abgebrochen, sondern als nächste Wortmeldung
-    // in die Warteschlange gestellt (30.11.: mehrere Dinge auf einmal, ohne minutenlange
-    // Pause zwischen den Sätzen). Der laufende Antwortstrom läuft einfach weiter.
-    loudRun = level >= VAD.start ? loudRun + 1 : 0;
+  if (state === "listen" || state === "think") {
+    // Ruhpegel mitlernen (nur leise Blöcke), damit die Schwelle zum Mikrofon passt.
+    if (level < VAD.start * 2) noiseAvg = noiseAvg * 0.9 + level * 0.1;
+    const start = vadStart();
+    loudRun = level >= start ? loudRun + 1 : 0;
+    // think: Reden wird NICHT abgebrochen, sondern als nächste Wortmeldung in die
+    // Warteschlange gestellt (30.11.: mehrere Dinge auf einmal, ohne minutenlange Pause).
     if (loudRun >= VAD.startFrames) startCapture(now);
   } else if (state === "speak") {
     // Barge-in: deutlich lauter und anhaltend, sonst stoppt jedes Echo die Antwort.
@@ -202,7 +209,7 @@ function onAudio(block) {
     if (loudRun >= VAD.bargeFrames) { stopSpeaking(true); startCapture(now); }
   } else if (state === "capture") {
     segment.push(block);
-    if (level >= VAD.start) quietSince = now;
+    if (level >= vadStart()) quietSince = now;
     // iOS suspendiert das Mikrofon, wenn der Bildschirm ausgeht (Track stumm/ended):
     // Diese Stille ist kein Satzende — sonst landet eine unvollständige Aufnahme als
     // Wortmeldung und die Transkription fehlen Teile (30.11.).
@@ -439,6 +446,7 @@ async function startCall() {
   }
   ring = []; segment = []; history = [];
   pending = []; turnBusy = false;
+  noiseAvg = 0;              // Ruhepegel pro Gespräch neu kalibrieren (AirPods vs. eingebautes Mikrofon)
   state = "listen";
   callBtn.innerHTML = '<span class="call-dot" aria-hidden="true">●</span>Auflegen';
   callBtn.classList.remove("primary");

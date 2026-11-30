@@ -86,6 +86,11 @@ class Settings:
     # Leer erlaubt im Browser die direkte Modellantwort, ohne den Meeting-Hook umzustellen.
     jarvis_call_answer_cmd: str | None = field(
         default_factory=lambda: os.environ.get("KOPROTOKOLL_JARVIS_CALL_ANSWER_CMD"))
+    # T3-Delegation im Anruf (30.11.): Aufträge aus der Wortmeldung als eigene T3-Threads starten.
+    jarvis_call_t3: bool = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_CALL_T3", "0") == "1")
+    jarvis_t3_bin: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_T3_BIN", "t3"))
+    # T3-Projekt für delegierte Aufträge; leer = workdir.
+    jarvis_t3_project: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_T3_PROJECT", ""))
     jarvis_context_cmd: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_CONTEXT_CMD", ""))
     # Startverzeichnis (workdir) für den Antwort-Harness — z. B. ein Repo, in dem Agents starten.
     jarvis_workdir: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_WORKDIR", ""))
