@@ -200,8 +200,18 @@ function onAudio(block) {
   } else if (state === "capture") {
     segment.push(block);
     if (level >= VAD.start) quietSince = now;
+    // iOS suspendiert das Mikrofon, wenn der Bildschirm ausgeht (Track stumm/ended):
+    // Diese Stille ist kein Satzende — sonst landet eine unvollständige Aufnahme als
+    // Wortmeldung und die Transkription fehlen Teile (30.11.).
+    if (micSuspended()) { quietSince = now; return; }
     if (now - quietSince >= VAD.endMs || now - turnStarted >= VAD.maxTurnMs) finishTurn();
   }
+}
+
+// Alle Mikrofone stumm oder beendet (iOS sperrt die Aufnahme im Hintergrund).
+function micSuspended() {
+  const tracks = micStream ? micStream.getAudioTracks() : [];
+  return tracks.length > 0 && tracks.every((t) => t.muted || t.readyState === "ended");
 }
 
 function startCapture(now) {
@@ -351,9 +361,19 @@ async function answerTurn(wav) {
 
 // ---------------------------------------------------------------- Start & Stopp
 async function setupMic() {
-  micStream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-  });
+  const base = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  try {
+    // 48 kHz anfordern: bessere ASR-Qualität als eine vom Gerät herunterskalierte Rate
+    // (30.11.: Transkription im Anruf schlechter als über den Kurzbefehl). Safari wirft
+    // OverconstrainedError, wenn es die Rate nicht kann — dann Fallback ohne sampleRate.
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: { ...base, sampleRate: 48000 } });
+  } catch (err) {
+    if (err && err.name === "OverconstrainedError") {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: base });
+    } else {
+      throw err;
+    }
+  }
   audioCtx = new (window.AudioContext || window.webkitAudioContext)();
   await audioCtx.resume();
   const source = audioCtx.createMediaStreamSource(micStream);

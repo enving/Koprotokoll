@@ -86,6 +86,18 @@ def test_app_wechsel_laesst_gespraech_im_hintergrund_weiterlaufen():
     assert "endCall()" not in hidden_block         # App-Wechsel legt NICHT auf
 
 
+def test_anruf_nimmt_48khz_mit_fallback_und_sperrpause_zaehlt_nicht_als_satzende():
+    # 30.11.: Transkription im Anruf schlechter als über den Kurzbefehl (zu niedrige Rate),
+    # und bei gesperrtem iPhone (Mikrofon-Track stumm) darf die Stille die Wortmeldung nicht
+    # abschneiden — sonst fehlen in der Transkription Teile.
+    import koprotokoll
+    js = (Path(koprotokoll.__file__).parent / "static" / "call.js").read_text()
+    assert "sampleRate: 48000" in js          # Aufnahme mit 48 kHz, wenn das Gerät kann
+    assert "OverconstrainedError" in js       # … sonst Fallback ohne sampleRate
+    assert "function micSuspended()" in js    # stummer/endeichter Track = iOS-Sperre
+    assert "if (micSuspended())" in js        # Sperrpause setzt die Stille-Uhr zurück
+
+
 def test_condition_wav_macht_leise_stimme_lauter(tmp_path):
     """Voxtral liefert ~-26 LUFS — fürs Telefon auf -14 LUFS normalisieren (gemessen 29.11.)."""
     import numpy as np

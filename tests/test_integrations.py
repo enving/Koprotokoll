@@ -186,6 +186,41 @@ def test_require_key_also_locally(client, monkeypatch):
     assert client.get("/api/meetings").status_code == 401
 
 
+def test_tailnet_clients_are_trusted_like_loopback(client, monkeypatch):
+    # 30.11.: Tristan vertraut dem Tailnet-Weg — Geräte im Tailscale-CGNAT (100.64.0.0/10)
+    # brauchen keinen API-Schlüssel, genau wie Loopback. Proxy-Header machen auch im
+    # Tailnet unvertraut; KOPROTOKOLL_REQUIRE_KEY=1 gilt weiterhin überall.
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    from koprotokoll import auth
+
+    monkeypatch.delenv("KOPROTOKOLL_REQUIRE_KEY", raising=False)
+
+    def req(host, headers=None):
+        raw = [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]
+        scope = {"type": "http", "method": "GET", "path": "/api/meetings", "headers": raw,
+                 "query_string": b"", "client": (host, 50000), "server": ("testserver", 80),
+                 "scheme": "http", "app": client.app}
+        return Request(scope)
+
+    for host in ("100.84.208.8", "100.94.78.9", "100.127.255.254"):
+        auth.require_auth(req(host))  # 200 ohne Schlüssel
+    # tailscale serve setzt X-Forwarded-For auf die echte Tailnet-IP: weiter schlüsselfrei
+    auth.require_auth(req("100.94.78.9", {"X-Forwarded-For": "100.94.78.9"}))
+    # fremde Adresse im Proxy-Header: Spoof-Schutz greift, auch mit Tailnet-client.host
+    with pytest.raises(HTTPException) as exc:
+        auth.require_auth(req("100.94.78.9", {"X-Forwarded-For": "203.0.113.7"}))
+    assert exc.value.status_code == 401
+    with pytest.raises(HTTPException) as exc:
+        auth.require_auth(req("203.0.113.7"))  # außerhalb des Tailnets weiterhin Schlüsselpflicht
+    assert exc.value.status_code == 401
+    monkeypatch.setenv("KOPROTOKOLL_REQUIRE_KEY", "1")
+    with pytest.raises(HTTPException) as exc:
+        auth.require_auth(req("100.94.78.9"))
+    assert exc.value.status_code == 401
+
+
 # --------------------------------------------------------------------------- OpenAI-kompatible Transkription
 def _transcribe(c, tmp_path, headers=None, filename="audio.wav", **data):
     files = {"file": (filename, wav_bytes(tmp_path, seconds=2), "audio/wav")}
