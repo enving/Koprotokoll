@@ -80,7 +80,10 @@ def call_sentences(llm: LLM, message: str) -> Iterator[str]:
         system = (
             f"{jarvis.SYSTEM_PROMPT}\n{jarvis.SPEAK_PROMPT}\n"
             "Du hast in diesem Anruf keine Werkzeuge für Arbeitsaufträge. "
-            "Behaupte nie, einen Auftrag ausgeführt, gespeichert oder weitergeleitet zu haben."
+            "Behaupte nie, einen Auftrag ausgeführt, gespeichert oder weitergeleitet zu haben. "
+            # 30.11.: Tristan fand Antworten teils sarkastisch/unfreundlich.
+            "Sei immer freundlich, hilfsbereit und aufmunternd — nie sarkastisch, nie spöttisch, "
+            "nie belehrend."
         )
         with closing(jarvis.chat_stream(llm, system, message)) as chunks:
             yield from jarvis.iter_sentences(chunks)

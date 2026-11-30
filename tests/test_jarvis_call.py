@@ -226,6 +226,22 @@ def test_anruf_reicht_t3_ergebnisse_in_den_kontext_und_antwortet_normal(tmp_path
     assert "CI ist grün." in seen[0]  # T3-Ergebnis landet im Prompt
 
 
+def test_anruf_systemprompt_verbietet_sarkasmus(tmp_path, monkeypatch):
+    # 30.11.: Tristan fand Antworten teils sarkastisch („Das war ein Scherz, oder?“) —
+    # der Anruf-Systemprompt muss Freundlichkeit festschreiben.
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True, jarvis_ref_audio=str(tmp_path / "stimme.wav"),
+                 jarvis_answer_cmd="", llm_enabled=True)
+    seen = {}
+
+    def fake_chat(llm, system, user):
+        seen["system"] = system
+        yield "Alles klar. "
+
+    monkeypatch.setattr(jarvis, "chat_stream", fake_chat)
+    list(call_sentences(LLM(s), "Hallo"))
+    assert "nie sarkastisch" in seen["system"] and "freundlich" in seen["system"]
+
+
 def test_condition_wav_macht_leise_stimme_lauter(tmp_path):
     """Voxtral liefert ~-26 LUFS — fürs Telefon auf -14 LUFS normalisieren (gemessen 29.11.)."""
     import numpy as np
