@@ -41,6 +41,8 @@ let speakAbort = null;         // Abbruch für Antwortstrom und Wiedergabe
 let history = [];              // letzte Wortmeldungen für Rückfragen
 let wakeLock = null;
 let ready = false;
+let pending = [];              // Warteschlange fertiger Wortmeldungen (30.11.: mehrere auf einmal)
+let turnBusy = false;          // läuft gerade eine Antwort?
 
 function apiKey() { try { return localStorage.getItem(KEY_STORE) || ""; } catch { return ""; } }
 
@@ -189,10 +191,11 @@ function onAudio(block) {
     loudRun = level >= VAD.start ? loudRun + 1 : 0;
     if (loudRun >= VAD.startFrames) startCapture(now);
   } else if (state === "think") {
-    // Wartet auf die Antwort: Reden unterbricht den laufenden Request und startet sofort
-    // eine neue Aufnahme (sonst gehen Wortmeldungen in der Wartezeit verloren).
+    // Wartet auf die Antwort: Reden wird NICHT abgebrochen, sondern als nächste Wortmeldung
+    // in die Warteschlange gestellt (30.11.: mehrere Dinge auf einmal, ohne minutenlange
+    // Pause zwischen den Sätzen). Der laufende Antwortstrom läuft einfach weiter.
     loudRun = level >= VAD.start ? loudRun + 1 : 0;
-    if (loudRun >= VAD.startFrames) { stopSpeaking(true); startCapture(now); }
+    if (loudRun >= VAD.startFrames) startCapture(now);
   } else if (state === "speak") {
     // Barge-in: deutlich lauter und anhaltend, sonst stoppt jedes Echo die Antwort.
     loudRun = level >= VAD.start * VAD.bargeFactor ? loudRun + 1 : 0;
@@ -226,13 +229,36 @@ function startCapture(now) {
 
 async function finishTurn() {
   const blocks = segment;
-  state = "think";
   segment = [];
   ring = [];
   loudRun = 0;
-  setStatus("Überlegt …");
-  const wav = encodeWav(blocks, audioCtx.sampleRate);
-  await answerTurn(wav);
+  pending.push(encodeWav(blocks, audioCtx.sampleRate));
+  if (turnBusy) {
+    // Eine Antwort läuft noch: nahtlos weiterhören und die nächste Wortmeldung anhängen.
+    state = "listen";
+    callBtn.classList.remove("listening");
+    setStatus(pending.length > 1
+      ? `Bereit — ${pending.length} Wortmeldungen in Warteschlange`
+      : "Bereit — 1 Wortmeldung in Warteschlange");
+  } else {
+    state = "think";
+    setStatus("Überlegt …");
+  }
+  pump();
+}
+
+// Warteschlange abarbeiten: immer nur eine Antwort gleichzeitig (saubere Wiedergabe),
+// aber beliebig viele Wortmeldungen können währenddessen eingereiht werden.
+async function pump() {
+  if (turnBusy || !pending.length || state === "off") return;
+  turnBusy = true;
+  const wav = pending.shift();
+  try {
+    await answerTurn(wav);
+  } finally {
+    turnBusy = false;
+    pump();
+  }
 }
 
 // ---------------------------------------------------------------- Antwortstrom
@@ -321,8 +347,9 @@ async function answerTurn(wav) {
           answerEl.textContent += cleanText(ev.text);
           transcript.scrollTop = transcript.scrollHeight;
         } else if (ev.type === "audio") {
-          state = "speak";
-          setStatus("Spricht …");
+          // Läuft gerade eine Aufnahme (Warteschlange), darf die Antwort den Zustand nicht
+          // überschreiben — sonst würde die Capture-Regelung abgewürgt.
+          if (state !== "capture") { state = "speak"; setStatus("Spricht …"); }
           try { await playSentence(ev.b64, signal); }
           catch {
             if (!signal.aborted && !audioFailed) {
@@ -330,7 +357,7 @@ async function answerTurn(wav) {
               notice("Ein Audio-Satz konnte nicht abgespielt werden.", true);
             }
           }
-          if (!signal.aborted) {
+          if (!signal.aborted && state !== "capture") {
             state = "think";
             setStatus("Überlegt …");
           }
@@ -411,6 +438,7 @@ async function startCall() {
     navigator.mediaSession.setActionHandler("pause", () => stopSpeaking(false));
   }
   ring = []; segment = []; history = [];
+  pending = []; turnBusy = false;
   state = "listen";
   callBtn.innerHTML = '<span class="call-dot" aria-hidden="true">●</span>Auflegen';
   callBtn.classList.remove("primary");
@@ -420,6 +448,7 @@ async function startCall() {
 
 function endCall() {
   stopSpeaking(false);
+  pending = [];            // Warteschlange verwerfen
   replyAudio?.pause();
   replyAudio = null;
   state = "off";

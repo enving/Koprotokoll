@@ -98,6 +98,56 @@ def test_anruf_nimmt_48khz_mit_fallback_und_sperrpause_zaehlt_nicht_als_satzende
     assert "if (micSuspended())" in js        # Sperrpause setzt die Stille-Uhr zurück
 
 
+def test_anruf_hat_warteschlange_statt_abbruch_in_denkphase():
+    # 30.11.: mehrere Wortmeldungen auf einmal — Reden in der Denkphase (think) wird nicht
+    # mehr abgebrochen, sondern in die Warteschlange (pending/pump) gestellt; Barge-in
+    # während der Wiedergabe (speak) bleibt Abbruch.
+    import koprotokoll
+    js = (Path(koprotokoll.__file__).parent / "static" / "call.js").read_text()
+    assert "let pending = []" in js and "let turnBusy = false" in js
+    assert "async function pump()" in js
+    think_block = js.split('state === "think"', 1)[1].split('state === "speak"', 1)[0]
+    assert "startCapture(now)" in think_block and "stopSpeaking" not in think_block
+    speak_block = js.split('state === "speak"', 1)[1].split('state === "capture"', 1)[0]
+    assert "stopSpeaking(true)" in speak_block  # Barge-in während der Wiedergabe bleibt
+    assert "Warteschlange" in js                # Status zeigt die Warteschlange an
+
+
+def test_zwei_anrufe_gleichzeitig_laufen_parallel(tmp_path, monkeypatch):
+    # Server-seitig: zwei Wortmeldungen gleichzeitig werden nebenläufig beantwortet
+    # (sync-Generator im Threadpool), nicht hintereinander.
+    import threading
+    import time
+
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True, jarvis_ref_audio=str(tmp_path / "stimme.wav"),
+                 jarvis_answer_cmd="", llm_enabled=True)
+
+    def slow_chat(llm, system, user):
+        time.sleep(0.8)
+        yield "Fertig. "
+
+    monkeypatch.setattr(jarvis, "chat_stream", slow_chat)
+    monkeypatch.setattr(jarvis, "tts_speech_stream",
+                        lambda text, settings, out_path, append=False, on_chunk=None: out_path.write_bytes(b"x"))
+    monkeypatch.setattr("koprotokoll.jarvis_call.condition_wav", lambda _: None)
+    llm = LLM(s)
+    results = []
+
+    def run():
+        results.append(list(call_events(wav(), FakeTranscriber(), llm, [])))
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    t0 = time.time()
+    for t in threads: t.start()
+    for t in threads: t.join()
+    elapsed = time.time() - t0
+    assert len(results) == 2
+    assert all(any('"done"' in e for e in r) for r in results)
+    assert elapsed < 1.5  # seriell wären es mindestens 1,6 s
+    calls = list((tmp_path / "jarvis" / "calls").glob("*.json"))
+    assert len(calls) == 2 and all(json.loads(c.read_text())["answer"] == "Fertig. " for c in calls)
+
+
 def test_condition_wav_macht_leise_stimme_lauter(tmp_path):
     """Voxtral liefert ~-26 LUFS — fürs Telefon auf -14 LUFS normalisieren (gemessen 29.11.)."""
     import numpy as np
