@@ -112,6 +112,26 @@ schlüsselgeschützten Endpoint. Ergebnis des Vibe-Laufs: `export.json` im Run-V
 Details und Felder: [api.md](api.md) (Abschnitt „Anruf im Browser“ / „Externe Voice-Agenten“). Alle Endpunkte liegen auf dem
 `api`-Router und verlangen von nicht-lokalen Clients einen gültigen API-Schlüssel.
 
+## Ausprobieren
+
+1. **La Plateforme (Browser, Mikrofon):** https://console.mistral.ai → einloggen →
+   Voice Agents → „Jarvis (lokal)“ (id `01a22d8e-…`) → Session starten und sprechen.
+   Der Agent ruft bei Aufträgen selbstständig `jarvis_auftrag` auf dem Mac auf.
+2. **Vom Mac per SDK (Terminal, Mikrofon/Lautsprecher):**
+   ```bash
+   pip install 'mistralai[voice-agents]' && brew install portaudio
+   export MISTRAL_API_KEY=…   # Keychain: security find-generic-password -a MISTRAL_API_KEY -w
+   python scripts/jarvis_voice_session.py           # spricht mit „Jarvis (lokal)“, Transkript im Terminal
+   python scripts/jarvis_voice_session.py --list    # listet Voice-Agenten (getestet 30.11.)
+   ```
+3. **Text-only ohne Audio (Tool-Wiring prüfen):** Chat-Completion mit dem Connector als Tool,
+   z. B. `POST /v1/chat/completions` mit `tools=[{"type":"connector","connector_id":"01a22d8b-…"}]`
+   und „Starte einen Auftrag: …“ — oder direkt `POST /v1/connectors/{id}/call_tool`.
+4. **Lokaler Vergleich:** Browser-Anruf `/anruf.html` (Tailnet: `https://mac.taile015c0.ts.net:8444/anruf.html`)
+   läuft parallel weiter — gleicher Agent-Brain, aber lokales Parakeet statt Voxtral-STT.
+
+Telefonie (eigene Nummer, Agent hebt ab) ist bei Mistral Enterprise-only, nicht self-serve.
+
 ## Offen / Caveats
 
 - **Datenschutz/TKG**: gehosteter Voice-Dienst verarbeitet Sprachdaten bei Mistral — siehe
