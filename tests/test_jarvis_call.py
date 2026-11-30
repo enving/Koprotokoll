@@ -121,6 +121,8 @@ def test_anruf_speichert_aufnahme_wav_und_loggt_format(tmp_path, monkeypatch, ca
     # die Anruf-Transkription (AirPods) schlechter ist als die Kurzbefehl-Aufnahme.
     import logging
 
+    import koprotokoll.jarvis_call as jc
+    monkeypatch.setattr(jc, "normalize_for_asr", lambda data, tmp: data)  # Bytes 1:1 speichern
     monkeypatch.setattr(jarvis, "tts_speech_stream",
                         lambda text, settings, out_path, append=False, on_chunk=None: out_path.write_bytes(b"x"))
     caplog.set_level(logging.INFO)
@@ -249,6 +251,25 @@ def test_speech_text_liest_bindestriche_nicht_als_minus():
     # 30.11.: „folge-30-datenschutz-betriebsrat“ wurde vorgelesen als „folge minus 30 …“.
     assert "-" not in speech_text("folge-30-datenschutz-betriebsrat, seit 33 Tagen offen")
     assert "folge 30 datenschutz betriebsrat" in speech_text("folge-30-datenschutz-betriebsrat")
+
+
+def test_normalize_for_asr_faellt_auf_original_zurueck(tmp_path, monkeypatch):
+    import koprotokoll.jarvis_call as jc
+
+    def kaputt(*a, **k):
+        raise OSError("ffmpeg weg")
+
+    monkeypatch.setattr(jc.subprocess, "run", kaputt)
+    assert jc.normalize_for_asr(b"RIFF-original", tmp_path) == b"RIFF-original"
+
+
+def test_referenzstimmen_umfassen_airpods_referenz(tmp_path):
+    import koprotokoll.jarvis_call as jc
+
+    (tmp_path / "jarvis-stimme-airpods.wav").write_bytes(b"RIFF")
+    s = Settings(data_dir=tmp_path, jarvis_ref_audio=str(tmp_path / "stimme.wav"))
+    refs = jc.reference_voices(s)
+    assert refs == [tmp_path / "stimme.wav", tmp_path / "jarvis-stimme-airpods.wav"]
 
 
 def test_anruf_speakercheck_weist_fremde_stimme_ab(tmp_path, monkeypatch):

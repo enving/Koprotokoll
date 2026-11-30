@@ -188,29 +188,69 @@ def _embedding(settings, wav_bytes: bytes):
     return vec / norm if norm else None
 
 
-def speaker_score(settings, wav_bytes: bytes) -> float | None:
-    """Kosinus-Ähnlichkeit der Aufnahme zur Referenzstimme; None = Check nicht möglich.
+def reference_voices(settings) -> list[Path]:
+    """Alle Referenzstimmen: konfigurierte Ref + AirPods-Referenz (gleiche Aufnahmekette).
 
-    Kalibriert 30.11.: eigene Stimme 0,49–1,0, fremde Stimme (TTS) 0,05. Fail-open: bei
-    Fehlern None (Check aus)."""
-    ref = settings.jarvis_ref_audio or str(settings.data_dir / "jarvis-stimme.wav")
-    if not settings.jarvis_speaker_check or not Path(ref).is_file():
+    30.11.: gegen die alte Memo-Referenz kamen AirPods-Anrufe nur auf 0,08–0,40 (falsch
+    abgelehnt); gegen eine AirPods-Referenz aus einem echten Anruf 0,40–1,0."""
+    refs = []
+    if settings.jarvis_ref_audio:
+        refs.append(Path(settings.jarvis_ref_audio))
+    airpods = settings.data_dir / "jarvis-stimme-airpods.wav"
+    if airpods.is_file():
+        refs.append(airpods)
+    if not refs:
+        fallback = settings.data_dir / "jarvis-stimme.wav"
+        if fallback.is_file():
+            refs.append(fallback)
+    return refs
+
+
+def speaker_score(settings, wav_bytes: bytes) -> float | None:
+    """Beste Kosinus-Ähnlichkeit über alle Referenzstimmen; None = Check nicht möglich.
+
+    Kalibriert 30.11.: eigene Stimme 0,4–1,0 (AirPods-Ref), fremde Stimme (TTS) 0,05.
+    Fail-open: bei Fehlern None (Check aus)."""
+    refs = reference_voices(settings)
+    if not settings.jarvis_speaker_check or not refs:
         return None
     try:
-        mtime = Path(ref).stat().st_mtime
-        cache_key = f"{ref}:{mtime}"
-        if cache_key not in _ref_embedding_cache:
-            _ref_embedding_cache.clear()
-            _ref_embedding_cache[cache_key] = _embedding(settings, Path(ref).read_bytes())
-        ref_emb = _ref_embedding_cache.get(cache_key)
-        cur = _embedding(settings, wav_bytes)
-        if ref_emb is None or cur is None:
-            return None
         import numpy as np
-        return float(np.dot(ref_emb, cur))
+        cur = _embedding(settings, wav_bytes)
+        if cur is None:
+            return None
+        best = -1.0
+        for ref in refs:
+            mtime = ref.stat().st_mtime
+            cache_key = f"{ref}:{mtime}"
+            if cache_key not in _ref_embedding_cache:
+                _ref_embedding_cache[cache_key] = _embedding(settings, ref.read_bytes())
+            ref_emb = _ref_embedding_cache.get(cache_key)
+            if ref_emb is not None:
+                best = max(best, float(np.dot(ref_emb, cur)))
+        return best if best >= 0 else None
     except Exception as exc:  # noqa: BLE001 – Check darf den Anruf nie brechen
         log.warning("Jarvis-Anruf: Sprechercheck fehlgeschlagen (%s)", type(exc).__name__)
         return None
+
+
+def normalize_for_asr(data: bytes, tmp_root: Path) -> bytes:
+    """Aufnahme fürs ASR normalisieren (leise AirPods-Aufnahmen sonst Murks, 30.11.).
+
+    ffmpeg loudnorm auf -20 LUFS + Hochpass; bei Fehler Original zurückgeben."""
+    try:
+        with TemporaryDirectory(prefix="norm-", dir=tmp_root) as tmp:
+            src = Path(tmp) / "in.wav"
+            src.write_bytes(data)
+            dst = Path(tmp) / "out.wav"
+            subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-i", str(src),
+                 "-af", "highpass=f=80,loudnorm=I=-20:TP=-1.5:LRA=11",
+                 "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(dst)],
+                check=True, capture_output=True, timeout=20)
+            return dst.read_bytes()
+    except (OSError, subprocess.SubprocessError):
+        return data
 
 
 def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
@@ -221,6 +261,9 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
     record: dict[str, object] = {}
     answer_text = ""
     try:
+        # Leise Aufnahmen (AirPods-Pegel teils 0.005) normalisieren, sonst transkribiert das
+        # ASR Murks (30.11.). Sprechercheck läuft auf denselben normalisierten Daten.
+        data = normalize_for_asr(data, tmp_root)
         words, _ = transcribe_upload(BytesIO(data), ".wav", transcriber, tmp_root)
         question = " ".join(word.text for word in words).strip()
         if not question:

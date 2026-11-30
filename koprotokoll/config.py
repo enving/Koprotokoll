@@ -112,7 +112,7 @@ class Settings:
     # Sprechercheck im Anruf (30.11.): nur Tristans Stimme darf Anweisungen geben —
     # Embedding-Kosinus gegen die Referenzstimme (jarvis_ref_audio), darunter wird ignoriert.
     jarvis_speaker_check: bool = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_SPEAKER_CHECK", "1") == "1")
-    jarvis_speaker_threshold: float = field(default_factory=lambda: float(_env("KOPROTOKOLL_JARVIS_SPEAKER_THRESHOLD", "0.40")))
+    jarvis_speaker_threshold: float = field(default_factory=lambda: float(_env("KOPROTOKOLL_JARVIS_SPEAKER_THRESHOLD", "0.35")))
 
     # Google-Integration (Kalender + Gmail) – OAuth-Client aus der Google Cloud Console.
     google_client_id: str = field(default_factory=lambda: _env("KOPROTOKOLL_GOOGLE_CLIENT_ID", ""))
