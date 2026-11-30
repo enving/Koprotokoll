@@ -31,6 +31,23 @@ def test_classify_tasks_fallback_und_cap():
     assert jarvis_t3.classify_tasks(FakeLLM('["a","b","c","d","e","f","g"]'), "x") == ["a", "b", "c", "d", "e"]
 
 
+def test_classify_tasks_imperativ_ohne_llm():
+    # 30.11.: „Löschen, löschen ist das alles spurlos.“ — klare Imperative gehen direkt als
+    # Auftrag durch, ohne LLM-Runde (das LLM hatte sie nicht erkannt).
+    class Boom:
+        def chat(self, *a, **k):
+            raise AssertionError("LLM darf bei Imperativ nicht aufgerufen werden")
+
+    msg = "Löschen, löschen ist das alles spurlos."
+    assert jarvis_t3.classify_tasks(Boom(), msg) == [msg]
+    assert jarvis_t3.classify_tasks(Boom(), "Prüfe bitte PR #65 auf CI-Status") == [
+        "Prüfe bitte PR #65 auf CI-Status"]
+    # Fragen bleiben LLM-Weg
+    llm = FakeLLM("[]")
+    assert jarvis_t3.classify_tasks(llm, "Was ist nischen-test genau?") == []
+    assert llm.calls  # LLM wurde gefragt
+
+
 def test_delegate_startet_einen_thread_pro_auftrag(tmp_path, monkeypatch):
     s = Settings(data_dir=tmp_path, jarvis_workdir=str(tmp_path), jarvis_t3_bin="t3")
     calls = []

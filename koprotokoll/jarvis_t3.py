@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -20,6 +21,15 @@ log = logging.getLogger(__name__)
 MAX_TASKS = 5
 STATE_FILE = "t3-threads.json"
 TERMINAL_STATES = ("completed", "failed", "cancelled", "error")
+
+# Deterministischer Vorab-Check: klare Imperative/Arbeitsverben sind immer Aufträge —
+# 30.11.: „Löschen, löschen ist das alles spurlos.“ erkannte das LLM nicht als Auftrag.
+IMPERATIVE = re.compile(
+    r"\b(lösch\w*|entfern\w*|ändere|änder\w*|installier\w*|aktualisier\w*|push\w*|erstelle|"
+    r"baue|bau\w*|räum\w*|fix\w*|reparier\w*|führe\s+aus|starte|schreibe|lade\s+hoch|check\w*|"
+    r"prüfe|teste|update\w*)\b",
+    re.IGNORECASE,
+)
 
 CLASSIFY_SYSTEM = (
     "Du zerlegst eine deutsche Sprachnachricht in Arbeitsaufträge für einen Agenten. "
@@ -32,6 +42,8 @@ CLASSIFY_SYSTEM = (
 
 def classify_tasks(llm, message: str) -> list[str]:
     """LLM-Zerlegung der Wortmeldung in Aufträge; bei jedem Fehler konservativ []."""
+    if IMPERATIVE.search(message):
+        return [message.strip()[:500]]
     try:
         raw = llm.chat(CLASSIFY_SYSTEM, message, json_mode=True)
         data = json.loads(raw)
