@@ -23,7 +23,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from . import auth
 from . import cli_llm
@@ -79,6 +79,12 @@ class CorrectionIn(BaseModel):
 
 class JarvisSettingsIn(BaseModel):
     workdir: str = ""  # Startverzeichnis des Antwort-Harness; leer = nicht gesetzt
+
+
+class JarvisTaskIn(BaseModel):
+    task: str = Field(min_length=1, max_length=2000)
+    engine: Literal["t3", "vibe"] = "t3"  # vibe = headless Mistral Vibe CLI auf dem Mac
+    project: str = Field("", max_length=500)  # optional: abweichendes Arbeitsverzeichnis
 
 
 class TranscriptVersionIn(BaseModel):
@@ -807,6 +813,38 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         if not path.is_file():
             raise HTTPException(404, "Nicht gefunden.")
         return json.loads(path.read_text())
+
+    @api.post("/api/jarvis/task", tags=["jarvis"])
+    def jarvis_task_start(body: JarvisTaskIn):
+        """Arbeitsauftrag für einen externen Voice-Agenten (Tool-Call) annehmen.
+
+        Startet sofort einen T3-Thread oder einen headless Vibe-Lauf und antwortet mit der
+        Auftrags-ID; das Ergebnis holt der Agent später über GET /api/jarvis/task/{id} ab.
+        """
+        from . import jarvis_tasks
+        try:
+            entry = jarvis_tasks.start_task(s, body.task.strip(), engine=body.engine,
+                                            project=body.project.strip())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return jarvis_tasks.public(entry)
+
+    @api.get("/api/jarvis/tasks", tags=["jarvis"])
+    def jarvis_tasks_list():
+        """Letzte Voice-Agent-Aufträge (neueste zuerst, max. 50)."""
+        from . import jarvis_tasks
+        return {"tasks": [jarvis_tasks.public(e) for e in jarvis_tasks.load_tasks(s)[:50]]}
+
+    @api.get("/api/jarvis/task/{task_id}", tags=["jarvis"])
+    def jarvis_task_read(task_id: str):
+        """Stand/Ergebnis eines Voice-Agent-Auftrags (aktualisiert den Zustand nebenbei)."""
+        from . import jarvis_tasks
+        if not re.fullmatch(r"[0-9a-f]{32}", task_id):
+            raise HTTPException(400, "Ungültige Auftrags-ID.")
+        entry = jarvis_tasks.task_status(s, task_id)
+        if entry is None:
+            raise HTTPException(404, "Auftrag nicht gefunden.")
+        return jarvis_tasks.public(entry)
 
     @api.get("/api/jarvis", tags=["jarvis"])
     def jarvis_jobs():

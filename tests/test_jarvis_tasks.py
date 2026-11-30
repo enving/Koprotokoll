@@ -1,0 +1,132 @@
+"""Voice-Agent-Aufträge: POST /api/jarvis/task (T3- oder Vibe-Engine) + Status-Abruf."""
+
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from koprotokoll.app import create_app
+from koprotokoll.config import Settings
+from koprotokoll import jarvis_t3, jarvis_tasks
+
+
+def make_client(tmp_path, **settings):
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True, **settings)
+    return TestClient(create_app(s, background=False))
+
+
+def fake_run_t3_start(*args, **kwargs):
+    return {"threadId": "abc123", "link": "https://t3.example/thread/abc123", "title": "Bericht prüfen"}
+
+
+# ------------------------------------------------------------------ T3-Engine
+def test_t3_auftrag_startet_thread_und_status_holt_ergebnis(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run_t3(settings, args, stdin=""):
+        calls.append(args[0])
+        if args[0] == "start":
+            return fake_run_t3_start()
+        if calls.count("show") == 1:
+            return {"thread": {"status": "running"}, "messages": []}
+        return {"thread": {"status": "completed"},
+                "messages": [{"role": "assistant", "text": "Ergebnis: alles gut."}]}
+
+    monkeypatch.setattr(jarvis_t3, "run_t3", fake_run_t3)
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True)
+    entry = jarvis_tasks.start_task(s, "Prüfe den Bericht.", engine="t3")
+    assert entry["status"] == "running" and entry["thread_id"] == "abc123"
+    assert entry["link"] == "https://t3.example/thread/abc123"
+
+    running = jarvis_tasks.task_status(s, entry["id"])
+    assert running["status"] == "running" and running["result"] == ""
+    done = jarvis_tasks.task_status(s, entry["id"])
+    assert done["status"] == "completed" and done["result"] == "Ergebnis: alles gut."
+
+    # Die öffentliche Sicht enthält keine lokalen Pfade/PIDs/Secrets.
+    pub = jarvis_tasks.public(entry)
+    assert set(pub) == {"id", "engine", "task", "status", "title", "link", "result", "started", "finished"}
+    assert "run_dir" not in pub and "pid" not in pub
+
+    # Zustand liegt in der eigenen Datei — Mitschnitte der Anruf-Delegation bleiben unberührt.
+    state = json.loads((tmp_path / "jarvis" / "voice-tasks.json").read_text())
+    assert state[0]["id"] == entry["id"]
+    assert not (tmp_path / "jarvis" / "t3-threads.json").exists()
+
+
+def test_t3_auftrag_mit_fehlgeschlagenem_start(tmp_path, monkeypatch):
+    monkeypatch.setattr(jarvis_t3, "run_t3", lambda *a, **k: None)
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True)
+    entry = jarvis_tasks.start_task(s, "Irgendwas.", engine="t3")
+    assert entry["status"] == "failed" and "nicht gestartet" in entry["result"]
+
+
+def test_unbekannte_engine_wirft_valueerror(tmp_path):
+    s = Settings(data_dir=tmp_path)
+    with pytest.raises(ValueError, match="Unbekannte Engine"):
+        jarvis_tasks.start_task(s, "egal", engine="jython")
+
+
+# ------------------------------------------------------------------ Vibe-Engine
+def test_vibe_auftrag_laeuft_und_liest_export(tmp_path, monkeypatch):
+    monkeypatch.setattr("koprotokoll.jarvis_tasks.shutil.which", lambda b: "/usr/local/bin/vibe")
+
+    class FakePopen:
+        def __init__(self, cmd, **kwargs):
+            self.pid = 424242
+            FakePopen.cmd = cmd
+
+    monkeypatch.setattr("koprotokoll.jarvis_tasks.subprocess.Popen", FakePopen)
+    monkeypatch.setattr("koprotokoll.jarvis_tasks.os.kill",
+                        lambda pid, sig: (_ for _ in ()).throw(ProcessLookupError()))
+
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True, jarvis_workdir=str(tmp_path))
+    entry = jarvis_tasks.start_task(s, "Räum den Schreibtisch auf.", engine="vibe")
+    assert entry["status"] == "running" and entry["pid"] == 424242
+    assert "--auto-approve" in FakePopen.cmd and str(tmp_path) in FakePopen.cmd
+
+    # Lauf "beendet": export.json liegt im run_dir.
+    run_dir = tmp_path / "jarvis" / "vibe-runs" / entry["id"]
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "export.json").write_text(json.dumps({"outcome": "Erledigt.", "stop_reason": "done"}))
+    done = jarvis_tasks.task_status(s, entry["id"])
+    assert done["status"] == "completed" and "Erledigt." in done["result"]
+
+
+def test_vibe_ohne_cli_schlaegt_fehl(tmp_path, monkeypatch):
+    monkeypatch.setattr("koprotokoll.jarvis_tasks.shutil.which", lambda b: None)
+    s = Settings(data_dir=tmp_path)
+    entry = jarvis_tasks.start_task(s, "egal", engine="vibe")
+    assert entry["status"] == "failed" and "nicht gefunden" in entry["result"]
+
+
+# ------------------------------------------------------------------ Endpoints
+def test_endpoint_post_get_list(tmp_path, monkeypatch):
+    monkeypatch.setattr(jarvis_t3, "run_t3", lambda settings, args, stdin="": fake_run_t3_start()
+                        if args[0] == "start" else {"thread": {"status": "completed"},
+                                                    "messages": [{"role": "assistant", "text": "Fertig."}]})
+    with make_client(tmp_path) as client:
+        r = client.post("/api/jarvis/task", json={"task": "Prüfe den Bericht.", "engine": "t3"})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["engine"] == "t3" and body["status"] == "running"
+        assert len(body["id"]) == 32
+
+        r = client.get(f"/api/jarvis/task/{body['id']}")
+        assert r.status_code == 200 and r.json()["status"] == "completed" and r.json()["result"] == "Fertig."
+
+        r = client.get("/api/jarvis/tasks")
+        assert r.status_code == 200 and r.json()["tasks"][0]["id"] == body["id"]
+
+        assert client.get("/api/jarvis/task/zu-kurz").status_code == 400
+        assert client.get("/api/jarvis/task/" + "a" * 32).status_code == 404
+        assert client.post("/api/jarvis/task", json={"task": "", "engine": "t3"}).status_code == 422
+        assert client.post("/api/jarvis/task", json={"task": "x", "engine": "jython"}).status_code == 422
+
+
+def test_post_von_fremder_webseite_wird_abgelehnt(tmp_path):
+    # Server-zu-Server (Mistral-Tool-Call ohne Origin) geht durch; fremde Webseite nicht.
+    with make_client(tmp_path) as client:
+        r = client.post("/api/jarvis/task", json={"task": "x"},
+                        headers={"Origin": "https://evil.example"})
+        assert r.status_code == 403

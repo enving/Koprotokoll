@@ -33,7 +33,7 @@ curl -H "Authorization: Bearer $KEY" -o aufnahme.wav "http://localhost:8000/api/
 | Bots | `POST/GET /api/bots`, `GET/DELETE /api/bots/{id}` |
 | Webhooks | `GET/POST /api/webhooks`, `DELETE /api/webhooks/{id}`, `POST /api/webhooks/{id}/test` |
 | Transkription (OpenAI-kompatibel) | `POST /v1/audio/transcriptions` |
-| Assistent-Hook („Jarvis“) | `GET /api/jarvis`, `GET /api/jarvis/latest`, `POST /api/jarvis/run/{id}`, `GET /api/jarvis/audio/latest`, `GET /api/jarvis/audio/{id}`, `GET /api/jarvis/stream/{id}` (SSE), `GET/POST /api/jarvis/call`, `GET /api/jarvis/config`, `POST /api/jarvis/settings`, `GET /api/jarvis/calls`, `GET /api/jarvis/calls/{name}` (Browser-Anruf) |
+| Assistent-Hook („Jarvis“) | `GET /api/jarvis`, `GET /api/jarvis/latest`, `POST /api/jarvis/run/{id}`, `GET /api/jarvis/audio/latest`, `GET /api/jarvis/audio/{id}`, `GET /api/jarvis/stream/{id}` (SSE), `GET/POST /api/jarvis/call`, `GET /api/jarvis/config`, `POST /api/jarvis/settings`, `GET /api/jarvis/calls`, `GET /api/jarvis/calls/{name}` (Browser-Anruf), `POST /api/jarvis/task`, `GET /api/jarvis/tasks`, `GET /api/jarvis/task/{id}` (externe Voice-Agenten, siehe [jarvis-voice-agent.md](jarvis-voice-agent.md)) |
 | Schlüssel | `GET/POST /api/keys`, `DELETE /api/keys/{id}`, `GET /api/tokens` (Schlüssel prüfen) |
 | Google | `GET/DELETE /api/integrations/google`, `PUT …/client`, `GET …/connect`, `PATCH …/settings`, `POST …/sync` |
 | Kalender-Quellen | `GET/POST /api/calendars`, `GET /api/calendars/presets`, `PATCH/DELETE /api/calendars/{id}`, `GET/POST /api/calendars/{id}/test`, `POST /api/calendars/sync` |
@@ -569,8 +569,11 @@ Die Umgebungsvariable hat Vorrang. Das Kommando braucht eigene Werkzeuge und Ber
 für Arbeiten an Repos und für das Weiterleiten an andere Threads.
 Springt bei einem Ausfall das Sprachmodell ein, meldet Jarvis den Wechsel im Gespräch.
 Das Serverlog nennt den Fehlertyp, das Zeitlimit oder den Rückgabecode des Kommandos.
-Vor dem Vorlesen entfernt Jarvis Markdown. Der Browser wartet 2,2 Sekunden auf das Sprechende,
-damit Denkpausen eine Wortmeldung nicht abschneiden.
+Vor dem Vorlesen entfernt Jarvis Markdown. Der Browser wartet 1,5 Sekunden auf das Sprechende,
+damit Denkpausen eine Wortmeldung nicht abschneiden (30.11. von 2,2 s verkürzt; Messwert offen:
+Abschneide-Rate vs. Wartezeit). Das gesprochene Lebenszeichen (`ack`) wird erst nach
+`KOPROTOKOLL_JARVIS_ACK_DELAY` Sekunden (Default 4) nachgereicht, wenn bis dahin kein
+Antwortsatz kam.
 
 **Gesprächsmitschnitt.** Jarvis speichert die Wortmeldung nach der Spracherkennung unter
 `data/jarvis/calls/`. Das Feld `answer` bleibt leer, bis ein vollständiger Antworttext vorliegt.
@@ -583,6 +586,18 @@ ob der Wissensabruf Text beigesteuert hat. Ein endgültig leerer Antwortstrom er
 `outcome: "empty_answer"`. Die Konfiguration steht unter
 `GET /api/jarvis/config`. Das Startverzeichnis setzt `POST /api/jarvis/settings`
 mit `{"workdir": "/pfad/zum/repo"}`.
+
+**Externe Voice-Agenten (Tool-Call).** Ein gehosteter Voice-Agent (z. B. Mistral Studio Voice
+Agent) kann Aufträge auf diesen Mac delegieren — Setup und Tool-Schema in
+[jarvis-voice-agent.md](jarvis-voice-agent.md). `POST /api/jarvis/task` mit
+`{"task": "…", "engine": "t3"|"vibe", "project": "optional"}` startet sofort einen T3-Thread
+(Engine `t3`) oder einen headless Vibe-CLI-Lauf (Engine `vibe`, `KOPROTOKOLL_JARVIS_VIBE_BIN`)
+und antwortet mit `{"id", "engine", "status", "link", …}`. `GET /api/jarvis/task/{id}` liefert
+Aktualisierung und Ergebnis (`status` wechselt zu `completed`/`failed`/`cancelled`/`error`,
+`result` enthält den letzten Abschlusstext), `GET /api/jarvis/tasks` die letzten 50 Aufträge.
+Zustand: `data/jarvis/voice-tasks.json`, Vibe-Runs unter `data/jarvis/vibe-runs/<id>/`.
+Alle drei Endpunkte brauchen wie der Rest von `/api/…` einen API-Schlüssel, sobald die Anfrage
+nicht lokal ist.
 
 **Stimme:** Ist `KOPROTOKOLL_JARVIS_REF_AUDIO` gesetzt, wird diese Datei per Voice-Cloning
 (Voxtral, Modell `KOPROTOKOLL_JARVIS_TTS_MODEL`) als Stimme verwendet — die Stimme ist also

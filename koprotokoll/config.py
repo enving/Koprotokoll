@@ -91,6 +91,8 @@ class Settings:
     jarvis_t3_bin: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_T3_BIN", "t3"))
     # T3-Projekt für delegierte Aufträge; leer = workdir.
     jarvis_t3_project: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_T3_PROJECT", ""))
+    # Vibe-CLI für externe Voice-Agenten (Engine „vibe“ bei POST /api/jarvis/task).
+    jarvis_vibe_bin: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_VIBE_BIN", "vibe"))
     jarvis_context_cmd: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_CONTEXT_CMD", ""))
     # Startverzeichnis (workdir) für den Antwort-Harness — z. B. ein Repo, in dem Agents starten.
     jarvis_workdir: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_WORKDIR", ""))
