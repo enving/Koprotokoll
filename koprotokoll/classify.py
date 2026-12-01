@@ -1,7 +1,7 @@
 """Lokale Meeting-Klassifikation: Backfill bestehender Meetings + Auto-Schritt (Issue #62).
 
 Der Klassifizierer ist austauschbar (Protokoll `Classifier`): `LocalModelClassifier` nutzt
-bei vorhandenem Modell (Issue #61: BERT multilingual als ONNX auf CPU + Few-shot-Head
+bei vorhandenem Modell (Issue #61: multilingual-e5-small als ONNX auf CPU + Few-shot-Head
 aus den Label-Beispielen) Embeddings, sonst greift die keyword-basierte Heuristik
 `KeywordClassifier`; Tests nutzen einen Fake. Labels landen additiv in `meta.labels` –
 bestehende Labels, Titel und Notizen bleiben erhalten. Label-Sets kommen aus `labels.py`
@@ -63,8 +63,14 @@ class KeywordClassifier:
 
 
 # --------------------------------------------------------------------------- Ziel-Repo
-# Ko-Familie: nackter Name genügt, Kanonisch ist enving/<name>.
-KNOWN_REPOS = {"koprotokoll": "enving/Koprotokoll", "kodiktat": "enving/kodiktat"}
+# Ko-Familie: nackter Name genügt (auch gesprochene Varianten wie „Co-Protokoll“),
+# Kanonisch ist enving/<name>.
+KNOWN_REPOS = {
+    "koprotokoll": "enving/Koprotokoll",
+    "co-protokoll": "enving/Koprotokoll",
+    "coprotokoll": "enving/Koprotokoll",
+    "kodiktat": "enving/kodiktat",
+}
 _OWNER_REPO = re.compile(r"\b([A-Za-z0-9][A-Za-z0-9_.-]{1,})/([A-Za-z0-9][A-Za-z0-9_.-]{2,})\b")
 
 
@@ -82,13 +88,15 @@ def detect_repo(text: str) -> str | None:
 
 
 # ------------------------------------------------------------------ Lokales Modell (#61)
-# WordPiece-Modell, damit der Tokenizer ohne Zusatzpaket (tokenizers/sentencepiece) auskommt.
-CLASSIFIER_REPO = "Xenova/bert-base-multilingual-uncased"
-CLASSIFIER_FILES = ["onnx/model_quantized.onnx", "vocab.txt", "tokenizer_config.json", "config.json"]
+# e5-small: mehrsprachig (inkl. Deutsch), als ONNX quantized für CPU, Export mit
+# last_hidden_state. Tokenizer: Unigram (SentencePiece-kompatibel) – below in reinem
+# Python aus tokenizer.json, damit kein Zusatzpaket (tokenizers/sentencepiece) nötig ist.
+CLASSIFIER_REPO = "Xenova/multilingual-e5-small"
+CLASSIFIER_FILES = ["onnx/model_quantized.onnx", "tokenizer.json", "tokenizer_config.json", "config.json"]
 
 
 def ensure_classifier_model(models_dir: Path | str) -> Path:
-    """Klassifikationsmodell (BERT multilingual, ONNX quantized, CPU) nach <models_dir>/classifier laden."""
+    """Klassifikationsmodell (e5-small, ONNX quantized, CPU) nach <models_dir>/classifier laden."""
     from huggingface_hub import snapshot_download
 
     target = Path(models_dir) / "classifier"
@@ -96,62 +104,68 @@ def ensure_classifier_model(models_dir: Path | str) -> Path:
     return target
 
 
-class WordPieceTokenizer:
-    """Minimaler WordPiece-Tokenizer (BERT/e5) – nur stdlib, damit kein Zusatzpaket nötig ist."""
+class UnigramTokenizer:
+    """Unigram-Tokenizer (SentencePiece/e5) aus tokenizer.json – nur stdlib.
 
-    def __init__(self, vocab_path: Path | str, do_lower_case: bool = True, max_len: int = 256):
-        vocab: dict[str, int] = {}
-        for line in Path(vocab_path).read_text(encoding="utf-8").splitlines():
-            tok = line.strip()
-            if tok and tok not in vocab:
-                vocab[tok] = len(vocab)
-        self.vocab = vocab
-        self.do_lower_case = do_lower_case
+    Normalisierung per NFKC (Approximation des Precompiled-Charsmaps), Metaspace-
+    Prätokenisierung mit ‚▁‘, Viterbi-Segmentierung gegen das Unigram-Vokabular.
+    Gegen die Referenz-Implementierung (tokenizers) auf deutschen Beispielen
+    id-gleich validiert.
+    """
+
+    def __init__(self, tokenizer_json: Path | str, max_len: int = 512):
+        raw = json.loads(Path(tokenizer_json).read_text(encoding="utf-8"))
+        vocab = raw["model"]["vocab"]
+        self.vocab = {t: i for i, (t, _s) in enumerate(vocab)}
+        self.scores = {t: float(s) for t, s in vocab}
+        self.unk_id = self.vocab.get("<unk>", self.vocab.get("[UNK]", 3))
+        self.bos_id = self.vocab.get("<s>", self.vocab.get("[CLS]", 0))
+        self.eos_id = self.vocab.get("</s>", self.vocab.get("[SEP]", 2))
+        self.pad_id = self.vocab.get("<pad>", self.vocab.get("[PAD]", 1))
+        self.unk_score = self.scores.get("<unk>", -20.0)
         self.max_len = max_len
-        self.cls_id = vocab.get("[CLS]", 101)
-        self.sep_id = vocab.get("[SEP]", 102)
-        self.pad_id = vocab.get("[PAD]", 0)
-        self.unk_id = vocab.get("[UNK]", 100)
+        self.max_piece = 20
 
-    def _basic_tokens(self, text: str) -> list[str]:
-        if self.do_lower_case:
-            text = text.lower()
-        out = []
-        for ch in text:
-            if ch.isspace() or unicodedata.category(ch).startswith("P"):
-                out.append(" ")
-            else:
-                out.append(ch)
-        return "".join(out).split()
+    def _normalize(self, text: str) -> str:
+        text = unicodedata.normalize("NFKC", text)
+        return "".join(ch for ch in text if not unicodedata.category(ch).startswith("C"))
 
-    def _wordpiece(self, token: str) -> list[str]:
-        if token in self.vocab:
-            return [token]
-        start, pieces = 0, []
-        while start < len(token):
-            end, cur = len(token), None
-            while start < end:
-                piece = token[start:end]
-                if start > 0:
-                    piece = "##" + piece
-                if piece in self.vocab:
-                    cur = piece
-                    break
-                end -= 1
-            if cur is None:
-                return ["[UNK]"]
-            pieces.append(cur)
-            start = end
-        return pieces
+    def _metaspace(self, text: str) -> list[str]:
+        s = "▁" + text.replace(" ", "▁")
+        return ["▁" + p for p in s.split("▁") if p]
+
+    def _viterbi(self, piece: str) -> list[str]:
+        n = len(piece)
+        best = [float("-inf")] * (n + 1)
+        best[0] = 0.0
+        back = [0] * (n + 1)
+        for i in range(1, n + 1):
+            for j in range(max(0, i - self.max_piece), i):
+                sub = piece[j:i]
+                sc = self.scores.get(sub)
+                if sc is not None and best[j] + sc > best[i]:
+                    best[i] = best[j] + sc
+                    back[i] = j
+            if best[i] == float("-inf"):  # nicht segmentierbar -> <unk>
+                best[i] = best[i - 1] + self.unk_score
+                back[i] = i - 1
+        out, i = [], n
+        while i > 0:
+            j = back[i]
+            sub = piece[j:i]
+            out.append(sub if sub in self.scores else "<unk>")
+            i = j
+        out.reverse()
+        return out
 
     def encode_batch(self, texts: list[str], prefix: str = "query: "):
         rows = []
         for t in texts:
-            toks: list[str] = []
-            for bt in self._basic_tokens(prefix + t):
-                toks.extend(self._wordpiece(bt))
-            rows.append([self.cls_id] + [self.vocab.get(x, self.unk_id) for x in toks][: self.max_len - 2]
-                        + [self.sep_id])
+            ids = [self.bos_id]
+            for piece in self._metaspace(self._normalize(prefix + t)):
+                for tok in self._viterbi(piece):
+                    ids.append(self.vocab.get(tok, self.unk_id))
+            rows.append(ids[: self.max_len - 1] + [self.eos_id])
         width = max(len(r) for r in rows)
         input_ids = np.zeros((len(rows), width), dtype=np.int64)
         mask = np.zeros((len(rows), width), dtype=np.int64)
@@ -185,42 +199,52 @@ class OnnxEmbedder:
         if onnx is None:
             raise FileNotFoundError(f"Kein model_quantized.onnx unter {model_dir}")
         self.sess = ort.InferenceSession(str(onnx), providers=["CPUExecutionProvider"])
-        self.names = {i.name for i in self.sess.get_inputs()}
-        cfg_path = model_dir / "tokenizer_config.json"
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
-        self.tok = WordPieceTokenizer(model_dir / "vocab.txt",
-                                      do_lower_case=bool(cfg.get("do_lower_case", True)))
+        self.in_names = {i.name for i in self.sess.get_inputs()}
+        out_names = [o.name for o in self.sess.get_outputs()]
+        # Feature-Extraction-Exporte liefern last_hidden_state; MaskedLM-Exporte nur logits.
+        self.out_name = "last_hidden_state" if "last_hidden_state" in out_names else out_names[0]
+        self.tok = UnigramTokenizer(model_dir / "tokenizer.json")
 
     def embed(self, texts: list[str], prefix: str = "query: ") -> np.ndarray:
         ids, mask = self.tok.encode_batch(texts, prefix=prefix)
         feeds = {"input_ids": ids, "attention_mask": mask}
-        if "token_type_ids" in self.names:
+        if "token_type_ids" in self.in_names:
             feeds["token_type_ids"] = np.zeros_like(ids)
-        hidden = self.sess.run(None, feeds)[0]
+        hidden = self.sess.run([self.out_name], feeds)[0]
         m = mask[:, :, None].astype(np.float32)
         pooled = (hidden * m).sum(1) / m.sum(1).clip(min=1)
         return (pooled / np.linalg.norm(pooled, axis=1, keepdims=True)).astype(np.float32)
 
 
 class FewShotHead:
-    """Few-shot-Head: Softmax-Regression auf Embeddings – nur numpy, deterministisch (Start bei 0)."""
+    """Few-shot-Head: Softmax-Regression auf Embeddings – nur numpy, deterministisch (Start bei 0).
+
+    Klassengewichte balancieren die Beispiele automatisch (w_i = n / (k * |class i|)), damit
+    seltene Labels (z. B. ‚privat‘) nicht von häufigen (‚aufgabe‘) plattgedrückt werden.
+    """
 
     def __init__(self, labels: list[str]):
         self.labels = list(labels)
         self.W: np.ndarray | None = None
         self.b: np.ndarray | None = None
 
-    def fit(self, X: np.ndarray, y: np.ndarray, iters: int = 400, lr: float = 0.3, l2: float = 1e-4):
+    def fit(self, X: np.ndarray, y: np.ndarray, iters: int = 400, lr: float = 0.3,
+            l2: float = 1e-4, balanced: bool = True):
         k, d = len(self.labels), X.shape[1]
         self.W = np.zeros((k, d), dtype=np.float64)
         self.b = np.zeros(k, dtype=np.float64)
         Y = np.eye(k, dtype=np.float64)[y]
+        if balanced:
+            counts = np.bincount(y, minlength=k).clip(min=1).astype(np.float64)
+            sample_w = (len(y) / (k * counts))[y][:, None]
+        else:
+            sample_w = np.ones((len(y), 1))
         for _ in range(iters):
             Z = X @ self.W.T + self.b
             Z -= Z.max(axis=1, keepdims=True)
             P = np.exp(Z)
             P /= P.sum(axis=1, keepdims=True)
-            G = (P - Y) / len(y)
+            G = (P - Y) * sample_w / len(y)
             self.W -= lr * (G.T @ X + l2 * self.W)
             self.b -= lr * G.sum(axis=0)
         return self
@@ -249,7 +273,7 @@ class LocalModelClassifier:
         """Embedder bauen, wenn das Modell unter <data_dir>/models/classifier (oder Env) liegt."""
         model_dir = Path(os.environ.get("KOPROTOKOLL_CLASSIFY_MODEL")
                          or Path(data_dir) / "models" / "classifier")
-        if _model_file(model_dir) is None or not (model_dir / "vocab.txt").exists():
+        if _model_file(model_dir) is None or not (model_dir / "tokenizer.json").exists():
             return None
         try:
             return cls(embedder=OnnxEmbedder(model_dir))

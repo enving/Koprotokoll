@@ -144,7 +144,7 @@ unverändert).
   (`owner/repo`-Nennung oder bekannter Ko-Repo-Name wie „kodiktat“) und in
   `meta.target_repo` gespeichert; in Listen- und Detailantworten als `target_repo`.
 - **Klassifikator:** Liegt unter `<Datenordner>/models/classifier` ein ONNX-Modell
-  (`python scripts/download_models.py --classifier` lädt BERT multilingual, quantized, CPU),
+  (`python scripts/download_models.py --classifier` lädt multilingual-e5-small, quantized, CPU),
   arbeitet die Pipeline mit `LocalModelClassifier` (Embeddings per ONNX Runtime +
   Few-shot-Head aus den Label-Beispielen, Engine `onnx-embedding+few-shot`, nur numpy/onnxruntime,
   keine Cloud). Ohne Modell fällt sie auf die Keyword-Heuristik zurück.

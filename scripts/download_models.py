@@ -21,7 +21,7 @@ def main() -> None:
     parser.add_argument("--all-asr", action="store_true", help="auto/en und de vorbereiten")
     parser.add_argument("--asr-only", action="store_true", help="Sprechererkennung nicht herunterladen")
     parser.add_argument("--classifier", action="store_true",
-                        help="Klassifikationsmodell (BERT multilingual ONNX, Issue #61) zusätzlich vorbereiten")
+                        help="Klassifikationsmodell (e5-small ONNX, Issue #61) zusätzlich vorbereiten")
     args = parser.parse_args()
     s = Settings()
     s.ensure_dirs()

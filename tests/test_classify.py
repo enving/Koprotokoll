@@ -13,8 +13,8 @@ from fastapi.testclient import TestClient
 
 from koprotokoll.app import create_app
 from koprotokoll.classify import (Classification, FewShotHead, KeywordClassifier,
-                                  LocalModelClassifier, build_handoff, classify_meeting,
-                                  detect_repo, meeting_text)
+                                  LocalModelClassifier, UnigramTokenizer, build_handoff,
+                                  classify_meeting, detect_repo, meeting_text)
 from koprotokoll.config import Settings
 from koprotokoll.db import Database
 from koprotokoll.labels import parse_label_set
@@ -308,6 +308,7 @@ def test_local_model_classifier_fallback_auf_keyword_ohne_embedder():
 def test_detect_repo():
     assert detect_repo("Leg ein Issue in enving/Koprotokoll an: Doku fehlt") == "enving/Koprotokoll"
     assert detect_repo("mach in kodiktat einen PR mit deutschem Commit") == "enving/kodiktat"
+    assert detect_repo("das landet im Co-Protokoll, das ist hier das Repository") == "enving/Koprotokoll"
     assert detect_repo("allgemeines Thema ohne Repo-Bezug") is None
     assert detect_repo("siehe z. B. die Doku") is None
     assert detect_repo("") is None
@@ -361,3 +362,19 @@ def test_api_handoff_endpoint(tmp_path):
         assert "target_repo" in m  # Feld in der Meeting-Antwort vorhanden
         assert "target_repo" in client.get("/api/meetings").json()[0]
         assert client.get("/api/meetings/999/handoff").status_code == 404
+
+
+def test_unigram_tokenizer_sondertoken_maske_deterministisch(tmp_path):
+    import json as _json
+    vocab = [["<s>", 0.0], ["<pad>", 0.0], ["</s>", 0.0], ["<unk>", -20.0],
+             ["▁", -3.9], ["▁hallo", -5.0], ["h", -9.0], ["a", -9.0], ["l", -9.0], ["o", -9.0]]
+    tj = tmp_path / "tokenizer.json"
+    tj.write_text(_json.dumps({"model": {"type": "Unigram", "vocab": vocab}}), encoding="utf-8")
+    tok = UnigramTokenizer(tj)
+    ids, mask = tok.encode_batch(["hallo", "hallo"], prefix="")
+    assert ids.shape == mask.shape and ids.shape[0] == 2
+    assert ids[0, 0] == tok.bos_id                      # BOS am Anfang
+    assert ids[0, mask[0].sum() - 1] == tok.eos_id      # EOS vor dem Padding
+    assert (ids[0, mask[0].sum():] == tok.pad_id).all()  # Padding
+    assert tok.vocab["▁hallo"] in ids[0]                # bekanntes Wort als ein Token
+    assert (ids[0] == ids[1]).all()                      # deterministisch
