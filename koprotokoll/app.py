@@ -261,6 +261,7 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
     s = settings or Settings()
     s.ensure_dirs()
     db = Database(s.db_path)
+    auth.ensure_stable_api_key(db)  # iPhone/Tunnel-Key persistent im Schlüsselbund (01.12.)
     custom_transcriber = transcriber is not None
     default_mode = language_mode(None, s.asr_language)
     if transcriber is None:

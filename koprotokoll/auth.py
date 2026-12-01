@@ -19,6 +19,7 @@ import hashlib
 import ipaddress
 import os
 import secrets
+import subprocess
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
@@ -26,6 +27,9 @@ from fastapi import HTTPException, Request
 from .db import Database
 
 LOOPBACK = {"127.0.0.1", "::1", "localhost", "testclient"}
+
+KEYCHAIN_ACCOUNT = "KOPROTOKOLL_API_KEY"
+KEYCHAIN_NAME = "Keychain (iPhone/Tunnel)"
 TAILNET = ipaddress.ip_network("100.64.0.0/10")  # Tailscale-CGNAT: die eigenen Geräte
 
 
@@ -37,6 +41,45 @@ def create_key(db: Database, name: str) -> dict:
     key = "kp_" + secrets.token_urlsafe(32)
     key_id = db.add_api_key(name, key[:10], hash_key(key))
     return {"id": key_id, "name": name, "key": key}
+
+
+def keychain_key() -> str | None:
+    """Stabilen API-Key aus dem macOS-Schlüsselbund lesen (None, wenn keiner liegt)."""
+    try:
+        r = subprocess.run(["security", "find-generic-password", "-a", KEYCHAIN_ACCOUNT, "-w"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    key = r.stdout.strip()
+    return key or None
+
+
+def _write_keychain(key: str) -> None:
+    try:
+        subprocess.run(["security", "add-generic-password", "-U", "-a", KEYCHAIN_ACCOUNT,
+                        "-s", "koprotokoll", "-w", key],
+                       capture_output=True, timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def ensure_stable_api_key(db: Database) -> None:
+    """iPhone/Tunnel-Key überlebt Neustarts und DB-Verlust (01.12.).
+
+    Liegt ein Key im Schlüsselbund, wird er in die DB übernommen (falls dort fehlt).
+    Liegt keiner, wird EIN neuer erzeugt und in den Schlüsselbund geschrieben — ab dann
+    bleibt derselbe Key bestehen, das Handy muss ihn nie wieder neu anlegen.
+    """
+    key = keychain_key()
+    if key:
+        if not db.find_api_key(hash_key(key)):
+            db.add_api_key(KEYCHAIN_NAME, key[:10], hash_key(key))
+        return
+    key = "kp_" + secrets.token_urlsafe(32)
+    _write_keychain(key)
+    db.add_api_key(KEYCHAIN_NAME, key[:10], hash_key(key))
 
 
 def is_trusted_host(host: str) -> bool:

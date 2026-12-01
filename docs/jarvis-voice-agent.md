@@ -206,8 +206,16 @@ abgebrochen, Fehler) wird in `data/jarvis/review-pending.json` vorgemerkt
 - `GET /api/jarvis/review` — Pending-Liste
 - `POST /api/jarvis/review` — startet EINEN T3-Thread im Projekt kompass, der alle pending
   Mitschnitte (`data/jarvis/calls/*.json`) analysiert, Verbesserungen für den Voice-Agenten
-  vorschlägt und im Kompass einträgt; leert danach die Liste. Gedacht für „einmal täglich"
-  (z. B. per cron/launchd aufrufen) oder on-demand.
+  vorschlägt und im Kompass einträgt; leert danach die Liste. Gedacht für „einmal täglich“.
+- **T3-Scheduled-Task „Jarvis-Tagesreview"** (`scheduled-task:ed33584f-…`, tägl. 20:00, Projekt
+  koprotokoll): POSTet genau diesen Endpoint mit dem Key aus dem Schlüsselbund
+  (`security find-generic-password -a KOPROTOKOLL_API_KEY -w`) — kein manuelles Anstoßen nötig.
+
+**Stabiler API-Key fürs Handy (01.12.):** `auth.ensure_stable_api_key` läuft beim App-Start:
+Key aus dem macOS-Schlüsselbund (Account `KOPROTOKOLL_API_KEY`) wird in die DB übernommen;
+liegt keiner, wird EIN neuer erzeugt und in den Schlüsselbund geschrieben. Damit muss der Key
+auf dem iPhone nie wieder neu angelegt werden — solange der Schlüsselbund-Eintrag lebt, ist der
+Key nach jedem Neustart/DB-Verlust wieder da. Der aktuell gültige Key steht jetzt im Schlüsselbund.
 
 ## Offen / Caveats
 
