@@ -71,7 +71,7 @@ siehe Screenshot „User Input needed“). Deshalb meldet das Tool jetzt `status
 `hinweis` zurück, und der Agent (v3, ab 01.12. v6) weist Tristan an, die Frage im T3-UI zu
 beantworten. Verifiziert live 30.11.: `call_tool jarvis_threads` über den Mistral-Connector
 lieferte die Threads. Agent „Jarvis (lokal)“ ist auf v5 (Projekt-Parameter, T3-UI-Hinweis,
-Schreibweisen Enwing/Hannes, STT-Auto + context_bias).
+Schreibweisen Enving/Hannes, STT-Auto + context_bias).
 
 **Voice-Agent anlegen** (Studio oder `client.audio.agents.create`):
 
@@ -115,7 +115,7 @@ curl "https://api.mistral.ai/v1/connectors/<cid>/tools?refresh=true" -H "Authori
 ```
 Aktueller Stand 01.12.: Tunnel `https://processor-normal-mighty-eight.trycloudflare.com`, alle
 10 Tools antworten darüber. Agent „Jarvis (lokal)“ ist auf **v6**: `stt.language=null` (auto) +
-`stt.context_bias` nur mit deutschen Eigen-/Fachwörtern (Jarvis, Kompass, Koprotokoll, Enwing,
+`stt.context_bias` nur mit deutschen Eigen-/Fachwörtern (Jarvis, Kompass, Koprotokoll, Enving,
 Hannes, T3, Thread, Aufgabe, Auftrag, …). **Vorsicht:** Sprachwörter (English/German/Dutch) im
 Bias führen zu exactly dem Gegenteil — v5 transkribierte „Starte einen T3-Thread…" teilweise
 als Hindi, und mit UI-Pin „Deutsch" kam englisches „I'm speaking English" als „Dutch" an.
