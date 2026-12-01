@@ -97,6 +97,15 @@ function askKeyInline() {
     const v = ov.querySelector("#login-input").value.trim();
     if (!v) return;
     saveKey(v);
+    if (!readCookie(KEY_COOKIE)) {
+      // Safari blockiert Cookies: Key in der URL als Lesezeichen ist der robuste Fallback.
+      const url = `${location.origin}${location.pathname}?key=${encodeURIComponent(v)}`;
+      ov.querySelector("#login-form").innerHTML =
+        `<b>Cookie wurde blockiert.</b><span style="font-size:13px">Speichere stattdessen dieses Lesezeichen:</span>` +
+        `<code style="word-break:break-all;font-size:12px">${url}</code>` +
+        `<span style="font-size:12px;color:var(--muted,#666)">Safari → Teilen → Zum Home-Bildschirm / Lesezeichen</span>`;
+      return;
+    }
     ov.remove();
     location.reload();
   });

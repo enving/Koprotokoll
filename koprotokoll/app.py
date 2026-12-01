@@ -1805,6 +1805,15 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         fwd = request.headers.get("x-forwarded-for", "-")
         trusted = auth.is_local(request)
         has_cookie = bool(request.cookies.get("koprotokoll_api_key"))
+        # Nur eigenes Tailnet sieht den fertigen Lesezeichen-Link mit Key — nie an Fremde.
+        bookmark = ""
+        if trusted:
+            auth.ensure_stable_api_key(db)
+            key = auth.keychain_key() or ""
+            base = f"{request.url.scheme}://{request.headers.get('host', request.url.netloc)}"
+            bookmark = (f'<li>Lesezeichen (Key in URL, ueberlebt Cookie-Blockade): '
+                        f'<a href="{base}/?key={key}">{base}/?key=kp_…</a> '
+                        f'<code style="word-break:break-all">{base}/?key={key}</code></li>')
         html = f"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>Koprotokoll Status</title><body style="font-family:system-ui;max-width:34em;margin:2em auto;padding:0 1em">
 <h1>Status</h1><ul>
@@ -1812,6 +1821,7 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
 <li>X-Forwarded-For: <code>{fwd}</code></li>
 <li>eigenes Gerät (Tailnet/Loopback): <b>{'ja' if trusted else 'NEIN'}</b></li>
 <li>Login-Cookie gesetzt: <b>{'ja' if has_cookie else 'nein'}</b></li>
+{bookmark}
 </ul><p><a href="/login">Login (Cookie setzen)</a> · <a href="/">Hauptseite</a> · <a href="/anruf.html">Jarvis anrufen</a></p>
 </body>"""
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
