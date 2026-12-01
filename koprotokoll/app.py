@@ -1823,7 +1823,15 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
 <li>Login-Cookie gesetzt: <b>{'ja' if has_cookie else 'nein'}</b></li>
 {bookmark}
 </ul><p><a href="/login">Login (Cookie setzen)</a> · <a href="/">Hauptseite</a> · <a href="/anruf.html">Jarvis anrufen</a></p>
-</body>"""
+<p id="jscheck" style="font-size:13px;color:#888">JS-Check lädt …</p>
+</body>""" + """
+<script>
+(function(){var c=(document.cookie.match(/(?:^|; )koprotokoll_api_key=([^;]*)/)||[])[1]||"";
+var l="";try{l=localStorage.getItem("koprotokoll_api_key")||""}catch(e){l="(blockiert)"}
+document.getElementById("jscheck").textContent=
+"neues app.js geladen: "+(typeof saveKey==="function"?"ja":"NEIN (Cache!)")+
+" · Cookie lesbar: "+(c?"ja":"nein")+" · localStorage-Key: "+(l?l.slice(0,6)+"…":"nein");})();
+</script>"""
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
     @public.get("/", include_in_schema=False)
