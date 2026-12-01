@@ -283,44 +283,20 @@ def test_ensure_stable_api_key_keychain(tmp_path, monkeypatch):
     from koprotokoll import auth
     from koprotokoll.db import Database
 
-    class FakeCompleted:
-        def __init__(self, rc, out=""):
-            self.returncode = rc
-            self.stdout = out
-
     key = "kp_test123"
-    calls = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(cmd)
-        if "find-generic-password" in cmd:
-            return FakeCompleted(0, key + "\n")  # Key liegt im Schlüsselbund
-        return FakeCompleted(0)
-
-    monkeypatch.setattr(auth.subprocess, "run", fake_run)
+    monkeypatch.setattr(auth, "keychain_key", lambda: key)
+    writes = []
+    monkeypatch.setattr(auth, "_write_keychain", writes.append)
     db = Database(tmp_path / "t.sqlite3")
-    auth.ensure_stable_api_key(db)  # Key aus Keychain → in DB
-    assert db.find_api_key(auth.hash_key(key))
-    # zweiter Lauf: nicht doppelt anlegen
-    auth.ensure_stable_api_key(db)
+    auth.ensure_stable_api_key(db)  # Key aus Keychain → in DB, kein Schreiben
+    assert db.find_api_key(auth.hash_key(key)) and not writes
+    auth.ensure_stable_api_key(db)  # zweiter Lauf: nicht doppelt anlegen
     assert len(db.list_api_keys()) == 1
 
     # Keychain leer → neuen Key erzeugen UND in Keychain schreiben
-    monkeypatch.setattr(auth.subprocess, "run",
-                        lambda cmd, **kw: FakeCompleted(1) if "find-generic-password" in cmd else FakeCompleted(0, ""))
+    monkeypatch.setattr(auth, "keychain_key", lambda: None)
     db2 = Database(tmp_path / "t2.sqlite3")
     auth.ensure_stable_api_key(db2)
     keys = db2.list_api_keys()
     assert len(keys) == 1 and keys[0]["name"] == auth.KEYCHAIN_NAME
-    write = [c for c in calls if "add-generic-password" in c]  # vorheriger Lauf hatte keinen
-    # jetzt prüfen, dass beim Neuanlegen geschrieben wurde:
-    monkeypatch.setattr(auth.subprocess, "run",
-                        lambda cmd, **kw: FakeCompleted(1) if "find-generic-password" in cmd else FakeCompleted(0, ""))
-    seen_write = []
-    def fake_run2(cmd, **kwargs):
-        if "add-generic-password" in cmd:
-            seen_write.append(cmd)
-        return FakeCompleted(1) if "find-generic-password" in cmd else FakeCompleted(0, "")
-    monkeypatch.setattr(auth.subprocess, "run", fake_run2)
-    auth.ensure_stable_api_key(Database(tmp_path / "t3.sqlite3"))
-    assert seen_write and seen_write[0][-1].startswith("kp_")
+    assert writes and writes[0].startswith("kp_")

@@ -174,8 +174,9 @@ def test_remote_requests_need_api_key(client):
     assert client.get(f"/api/meetings?key={key}", headers=REMOTE).status_code == 200
     assert client.get("/api/meetings", headers={**REMOTE, "Authorization": "Bearer kp_falsch"}).status_code == 401
     listed = client.get("/api/keys").json()
-    assert listed[0]["name"] == "n8n" and "key" not in listed[0] and listed[0]["last_used"]
-    client.delete(f"/api/keys/{listed[0]['id']}")
+    entry = next(k for k in listed if k["name"] == "n8n")  # Keychain-Key steht zuerst (conftest)
+    assert "key" not in entry and entry["last_used"]
+    client.delete(f"/api/keys/{entry['id']}")
     assert client.get("/api/meetings", headers={**REMOTE, "Authorization": f"Bearer {key}"}).status_code == 401
     # OpenAPI-Doku und Weboberfläche bleiben erreichbar
     assert client.get("/openapi.json", headers=REMOTE).status_code == 200
