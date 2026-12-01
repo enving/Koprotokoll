@@ -68,10 +68,10 @@ Thread-Tools und offene Fragen: `jarvis_threads` zeigt Threads mit `pendingReque
 Per Sprache kann der Voice-Agent eine solche Frage nicht im T3-UI beantworten —
 `jarvis_thread_antwort` reicht die Antwort nur als nächsten Turn ein (Blockade bleibt bestehen,
 siehe Screenshot „User Input needed“). Deshalb meldet das Tool jetzt `status`/`pendingRequestCount`/
-`hinweis` zurück, und der Agent (v3) weist Tristan an, die Frage im T3-UI zu beantworten.
-Verifiziert live 30.11.: `call_tool jarvis_threads` über den Mistral-Connector lieferte die
-Threads. Agent „Jarvis (lokal)“ ist auf v3 (Projekt-Parameter, T3-UI-Hinweis, Schreibweisen
-Enwing/Hannes).
+`hinweis` zurück, und der Agent (v3, ab 01.12. v5) weist Tristan an, die Frage im T3-UI zu
+beantworten. Verifiziert live 30.11.: `call_tool jarvis_threads` über den Mistral-Connector
+lieferte die Threads. Agent „Jarvis (lokal)“ ist auf v5 (Projekt-Parameter, T3-UI-Hinweis,
+Schreibweisen Enwing/Hannes, STT-Auto + context_bias).
 
 **Voice-Agent anlegen** (Studio oder `client.audio.agents.create`):
 
@@ -96,10 +96,32 @@ T3-Thread auf dem Mac → `completed`, result „ok“.
 `Authorization: Bearer kp_…`) — siehe API-Abschnitt unten. MCP ist vorzuziehen, weil der Agent
 Status-Abfragen und Folge-Tools sauber über ein Protokoll bekommt.
 
-Caveat Tunnel: Quick Tunnels (`trycloudflare.com`) sind vergänglich (neue URL je Neustart) und
-ignorieren MCP's DNS-Rebinding-Schutz — deshalb hängt `/mcp/` an der Haupt-App und die
-Rebinding-Prüfung ist dort abgeschaltet (Auth über Key bleibt). Für Dauerbetrieb besser einen
-festen Hostnamen im benannten Tunnel (z. B. `*.holladiewaldfee.party`) auf Port 8000 legen.
+Caveat Tunnel: Quick Tunnels (`trycloudflare.com`) sind vergänglich (neue URL je Neustart, die
+alte URL stirbt mit dem Prozess — 01.12. passiert genau das) und ignorieren MCP's
+DNS-Rebinding-Schutz — deshalb hängt `/mcp/` an der Haupt-App und die Rebinding-Prüfung ist dort
+abgeschaltet (Auth über Key bleibt). Für Dauerbetrieb besser einen festen Hostnamen im benannten
+Tunnel (z. B. `*.holladiewaldfee.party`) auf Port 8000 legen.
+
+**Tunnel neu starten + Connector aktualisieren (01.12. erprobt):**
+```bash
+cloudflared tunnel --no-autoupdate --url http://127.0.0.1:8000   # neue URL aus stderr lesen
+# Connector-Server per PATCH, dann Credentials aktivieren, Tools prüfen:
+curl -X PATCH https://api.mistral.ai/v1/connectors/<cid> -H "Authorization: Bearer $MISTRAL_API_KEY" \
+  -H 'Content-Type: application/json' -d '{"server": "https://<neu>.trycloudflare.com/mcp/"}'
+curl -X POST https://api.mistral.ai/v1/connectors/<cid>/user/credentials -H "Authorization: Bearer $MISTRAL_API_KEY" \
+  -H 'Content-Type: application/json' -d '{"name":"jarvis-voice-agent","is_default":true,"credentials":{"bearer_token":"kp_…"}}'
+curl -X POST https://api.mistral.ai/v1/connectors/<cid>/user/activate -H "Authorization: Bearer $MISTRAL_API_KEY"
+curl "https://api.mistral.ai/v1/connectors/<cid>/tools?refresh=true" -H "Authorization: Bearer $MISTRAL_API_KEY"
+```
+Aktueller Stand 01.12.: Tunnel `https://processor-normal-mighty-eight.trycloudflare.com`, alle
+10 Tools antworten darüber. Agent „Jarvis (lokal)“ ist auf **v5**: `stt.language=null` (auto) +
+`stt.context_bias` mit Eigennamen (Jarvis, Kompass, Koprotokoll, Enwing, Hannes …) und
+Sprachwörtern (Deutsch, English, German, Dutch …). Grund: In der Le-Chat-Anruf-UI stand die
+Sprache auf „Deutsch" — englische Ansage „I'm speaking English" wurde als „I'm speaking Dutch"
+transkribiert. Abhilfe: im Anruf-UI Sprache auf „Auto" stellen (serverseitig ist auto gesetzt,
+die UI-Pin überstimmt aber offenbar), plus context_bias gegen die häufigsten Verhörer.
+Agent-Updates nur per **PUT** `/v1/audio/agents/<id>` (PATCH ist 405); PUT kann Connector-Credentials
+kicken → danach `user/activate` + `tools?refresh=true` prüfen.
 
 ## System-Prompt-Vorschlag (Deutsch)
 
