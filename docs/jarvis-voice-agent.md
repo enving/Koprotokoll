@@ -122,6 +122,16 @@ als Hindi, und mit UI-Pin „Deutsch" kam englisches „I'm speaking English" al
 Regel: Bias nur Eigennamen/Fachbegriffe der Zielsprache; im Anruf-UI Sprache passend zur
 Gesprächssprache einstellen („Auto"/„Deutsch"/„English"). STT-Modell war durchgehend
 `voxtral-mini-transcribe-realtime-3` (v2–v6), das Modell ist nicht das Problem.
+
+**Modell-Wahl in der Le-Chat-Anruf-UI (01.12.):** Die UI-Auswahl gilt pro Anruf und überstimmt
+die Server-Konfig. Verfügbar (Stand 01.12., `/v1/models`): STT `voxtral-mini-transcribe-realtime-3`
+(= „Realtime 3.0", stabil, empfohlen), `…-realtime-3-0` und `…-realtime-2602` (neuere Preview-Builds —
+„Vorsc…"-Umschalter in der UI, Qualität bei kurzen Äußerungen schlechter gesehen);
+TTS `voxtral-mini-tts-latest` (empfohlen) vs. `…-tts-3`/`…-3-0`/`…-2603`. Empfehlung: UI auf
+„Voxtral Mini Transcribe Realtime 3.0" (ohne Preview) + TTS „Voxtral Mini TTS latest" + Stimme
+„Tristan-neu" stellen — das ist serverseitig (v10) ohnehin so konfiguriert. Plus: `task_id="latest"`
+in `jarvis_auftrag_status` und Feld-Alias `auftrag` in `jarvis_auftrag` (Commit `b6036cd`), damit
+der Agent eine verlorene Auftrags-ID nicht zum Gesprächsbruch eskaliert.
 Agent-Updates nur per **PUT** `/v1/audio/agents/<id>` (PATCH ist 405); PUT kann Connector-Credentials
 kicken → danach `user/activate` + `tools?refresh=true` prüfen.
 
