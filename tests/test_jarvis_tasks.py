@@ -193,3 +193,27 @@ def test_start_task_projekt_per_name_oder_pfad(tmp_path, monkeypatch):
     # kein Treffer im Text → Default (workdir)
     jarvis_tasks.start_task(s, "irgendein auftrag ohne projektbezug", engine="t3")
     assert seen["project"] == str(tmp_path)
+
+
+def test_endpoint_akzeptiert_auftrag_als_alias_fuer_task(tmp_path, monkeypatch):
+    monkeypatch.setattr(jarvis_t3, "run_t3", lambda settings, args, stdin="", timeout=45: fake_run_t3_start()
+                        if args[0] == "start" else {"thread": {"status": "completed"},
+                                                    "messages": [{"role": "assistant", "text": "ok"}]})
+    with make_client(tmp_path) as client:
+        r = client.post("/api/jarvis/task", json={"auftrag": "Schreib Übergabe.md.", "engine": "t3"})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["status"] == "running" and len(body["id"]) == 32
+
+
+def test_endpoint_latest_liefert_neuesten_auftrag(tmp_path, monkeypatch):
+    monkeypatch.setattr(jarvis_t3, "run_t3", lambda settings, args, stdin="", timeout=45: fake_run_t3_start()
+                        if args[0] == "start" else {"thread": {"status": "completed"},
+                                                    "messages": [{"role": "assistant", "text": "fertig"}]})
+    with make_client(tmp_path) as client:
+        client.post("/api/jarvis/task", json={"task": "Erster Auftrag.", "engine": "t3"})
+        r2 = client.post("/api/jarvis/task", json={"task": "Zweiter Auftrag.", "engine": "t3"})
+        latest = client.get("/api/jarvis/task/latest")
+        assert latest.status_code == 200
+        assert latest.json()["id"] == r2.json()["id"]
+        assert latest.json()["task"] == "Zweiter Auftrag."

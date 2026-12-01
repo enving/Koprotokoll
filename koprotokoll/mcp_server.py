@@ -78,11 +78,16 @@ def send_bot(meeting_url: str, title: str = "") -> dict:
 
 
 @server.tool()
-def jarvis_auftrag(task: str, engine: str = "t3", project: str = "") -> dict:
+def jarvis_auftrag(task: str = "", engine: str = "t3", project: str = "", auftrag: str = "") -> dict:
     """Arbeitsauftrag an Tristans Mac: startet sofort einen T3-Thread (engine "t3", Default)
     oder einen headless Vibe-CLI-Lauf (engine "vibe") und gibt die Auftrags-ID zurück.
+    Der Text steht in task ODER auftrag (Alias — eins von beiden genügt).
     project: T3-Projekt als Name (z. B. "kompass", "koprotokoll") oder Pfad — bei leer wird
-    der Projektname aus dem Auftragstext erraten. Ergebnis später mit jarvis_auftrag_status abholen."""
+    der Projektname aus dem Auftragstext erraten. Ergebnis später mit jarvis_auftrag_status
+    abholen (task_id "latest" = neuester Auftrag)."""
+    task = (task or auftrag).strip()
+    if not task:
+        return {"error": "Feld task (oder auftrag) fehlt", "status": "error"}
     body = {"task": task, "engine": engine}
     if project:
         body["project"] = project
@@ -92,7 +97,8 @@ def jarvis_auftrag(task: str, engine: str = "t3", project: str = "") -> dict:
 @server.tool()
 def jarvis_auftrag_status(task_id: str) -> dict:
     """Status und Ergebnis eines Auftrags aus jarvis_auftrag (status: running, completed,
-    failed, cancelled, error; result enthält den Abschlusstext)."""
+    failed, cancelled, error; result enthält den Abschlusstext, link den T3-Thread).
+    task_id "latest" = neuester Auftrag (falls die ID aus dem Start-Call fehlt)."""
     return _call("GET", f"/api/jarvis/task/{task_id}")
 
 

@@ -144,3 +144,19 @@ def test_jarvis_thread_antwort_meldet_offene_frage(monkeypatch):
     assert out["gesendet"] is True
     assert out["status"] == "waiting" and out["pendingRequestCount"] == 1
     assert "T3-UI" in out["hinweis"]
+
+
+def test_jarvis_auftrag_akzeptiert_auftrag_alias(monkeypatch):
+    seen = []
+
+    def fake_call(method, path, body=None):
+        seen.append((method, path, body))
+        return {"id": "a" * 32, "status": "running"}
+
+    monkeypatch.setattr(mcp_server, "_call", fake_call)
+    out = mcp_server.jarvis_auftrag(auftrag="Schreib Übergabe.md.", project="kompass")
+    assert out["status"] == "running"
+    assert seen[0][2] == {"task": "Schreib Übergabe.md.", "engine": "t3", "project": "kompass"}
+    # beide leer → Fehler statt Request
+    out2 = mcp_server.jarvis_auftrag()
+    assert out2.get("status") == "error" and len(seen) == 1

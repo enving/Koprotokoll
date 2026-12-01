@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import AliasChoices, BaseModel, Field, ValidationError
 
 from . import auth
 from . import cli_llm
@@ -83,7 +83,8 @@ class JarvisSettingsIn(BaseModel):
 
 
 class JarvisTaskIn(BaseModel):
-    task: str = Field(min_length=1, max_length=2000)
+    # „auftrag" als Alias, weil Voice-Agenten das Feld gern so nennen (422 vermeiden)
+    task: str = Field(min_length=1, max_length=2000, validation_alias=AliasChoices("task", "auftrag"))
     engine: Literal["t3", "vibe"] = "t3"  # vibe = headless Mistral Vibe CLI auf dem Mac
     project: str = Field("", max_length=500)  # optional: abweichendes Arbeitsverzeichnis
 
@@ -864,8 +865,16 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
 
     @api.get("/api/jarvis/task/{task_id}", tags=["jarvis"])
     def jarvis_task_read(task_id: str):
-        """Stand/Ergebnis eines Voice-Agent-Auftrags (aktualisiert den Zustand nebenbei)."""
+        """Stand/Ergebnis eines Voice-Agent-Auftrags (aktualisiert den Zustand nebenbei).
+        task_id „latest" liefert den neuesten Auftrag — praktisch für Agenten, die die ID
+        aus einem earlier Tool-Call verloren haben."""
         from . import jarvis_tasks
+        if task_id == "latest":
+            entries = jarvis_tasks.load_tasks(s)
+            if not entries:
+                raise HTTPException(404, "Noch kein Auftrag vorhanden.")
+            entry = jarvis_tasks.task_status(s, entries[0]["id"])
+            return jarvis_tasks.public(entry) if entry else jarvis_tasks.public(entries[0])
         if not re.fullmatch(r"[0-9a-f]{32}", task_id):
             raise HTTPException(400, "Ungültige Auftrags-ID.")
         entry = jarvis_tasks.task_status(s, task_id)
