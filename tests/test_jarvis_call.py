@@ -899,3 +899,13 @@ def test_anruf_bestaetigt_nur_gestartete_auftraege(tmp_path, monkeypatch):
     assert "1 Auftrag" in success and "Bericht prüfen" in success and "Text kopieren" not in success
     assert "Startbestätigung" in missing and "Text kopieren" in missing
     assert [e["status"] for e in jarvis_t3.load_state(settings)] == ["running", "failed"]
+
+
+def test_finish_call_hook_marks_review_and_tolerates_webhook(tmp_path, monkeypatch):
+    from koprotokoll import jarvis_call, jarvis_tasks
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True)
+    monkeypatch.setenv("KOPROTOKOLL_JARVIS_CALL_WEBHOOK", "http://127.0.0.1:9/hook")  # nicht erreichbar
+    jarvis_call.finish_call_hook(s, "20261201-101500-x.json", {"ts": 1.0, "question": "q", "answer": "a"})
+    jarvis_call.finish_call_hook(s, "20261201-101500-x.json", {"ts": 1.0})  # Duplikat
+    pending = jarvis_tasks.load_pending_review(s)
+    assert len(pending) == 1 and pending[0]["name"].endswith("x.json") and pending[0]["outcome"] == "done"

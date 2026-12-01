@@ -253,3 +253,26 @@ def test_start_task_titel_und_fuzzy_projekt(tmp_path, monkeypatch):
     assert "--title" in args
     assert args[args.index("--title") + 1] == "Schreib die Übergabe.md fertig. Zweiter Satz."[:60]
     assert args[-2] == str(root / "koprotokoll")
+
+
+# ------------------------------------------------------- Review-Pending (Auto-Feedback)
+def test_review_pending_lifecycle(tmp_path, monkeypatch):
+    monkeypatch.setattr(jarvis_t3, "run_t3", lambda settings, args, stdin="", timeout=45: fake_run_t3_start()
+                        if args[0] == "start" else None)
+    with make_client(tmp_path) as client:
+        assert client.get("/api/jarvis/review").json()["count"] == 0
+        assert client.post("/api/jarvis/review").status_code == 404
+
+        s = Settings(data_dir=tmp_path, jarvis_enabled=True)
+        jarvis_tasks.add_pending_review(s, "20261201-101500-abc.json",
+                                         {"ts": 1.0, "question": "q", "answer": "a", "outcome": "done"})
+        jarvis_tasks.add_pending_review(s, "20261201-101500-abc.json", {"ts": 1.0})  # Duplikat
+        r = client.get("/api/jarvis/review")
+        assert r.json()["count"] == 1 and r.json()["pending"][0]["name"].endswith("abc.json")
+
+        r = client.post("/api/jarvis/review")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["status"] == "running" and len(body["id"]) == 32
+        assert "20261201-101500-abc.json" in body["task"]
+        assert client.get("/api/jarvis/review").json()["count"] == 0  # geleert

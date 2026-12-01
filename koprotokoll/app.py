@@ -863,6 +863,37 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         from . import jarvis_tasks
         return {"tasks": [jarvis_tasks.public(e) for e in jarvis_tasks.load_tasks(s)[:50]]}
 
+    @api.get("/api/jarvis/review", tags=["jarvis"])
+    def jarvis_review_pending():
+        """Anrufe, die noch kein Review gesehen haben (Auto-Feedback, siehe review-pending.json)."""
+        from . import jarvis_tasks
+        pending = jarvis_tasks.load_pending_review(s)
+        return {"count": len(pending), "pending": pending}
+
+    @api.post("/api/jarvis/review", tags=["jarvis"])
+    def jarvis_review_start():
+        """Startet EINEN Review-Auftrag (T3-Thread im Projekt kompass), der alle pending
+        Anrufe aus data/jarvis/calls/ auswertet: wiederkehrende Probleme finden, Verbesserungen
+        für den Voice-Agenten (STT-Bias, Instructions, Tools) vorschlagen und im Kompass
+        (ideen/jarvis-wake-word-pipeline.md) eintragen. Leert danach die Pending-Liste."""
+        from . import jarvis_tasks
+        pending = jarvis_tasks.load_pending_review(s)
+        if not pending:
+            raise HTTPException(404, "Keine pending Anrufe vorhanden.")
+        names = ", ".join(e["name"] for e in pending)
+        task = (
+            "Review der Jarvis-Sprachanrufe (Auto-Feedback-Schleife). Lies die Mitschnitte "
+            f"data/jarvis/calls/{names} (JSON mit question/answer/outcome) im Koprotokoll-Repo. "
+            "Finde wiederkehrende Probleme und Verbesserungen für den Voice-Agenten „Jarvis (lokal)“ "
+            "bei Mistral (STT context_bias, Instructions, MCP-Tools in koprotokoll/mcp_server.py). "
+            "Trage konkrete, begründete Vorschläge in ~/Documents/Dev/kompass/ideen/"
+            "jarvis-wake-word-pipeline.md ein (neuer datierter Abschnitt). Ändere nichts an der "
+            "Agent-Konfig oder am Code selbst — nur Analyse und Vorschläge im Kompass."
+        )
+        entry = jarvis_tasks.start_task(s, task, engine="t3", project="kompass")
+        jarvis_tasks.clear_pending_review(s)
+        return jarvis_tasks.public(entry)
+
     @api.get("/api/jarvis/task/{task_id}", tags=["jarvis"])
     def jarvis_task_read(task_id: str):
         """Stand/Ergebnis eines Voice-Agent-Auftrags (aktualisiert den Zustand nebenbei).

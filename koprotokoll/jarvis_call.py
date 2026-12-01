@@ -8,9 +8,11 @@ from contextlib import closing, suppress
 from io import BytesIO
 import json
 import logging
+import os
 import queue
 import re
 import subprocess
+import urllib.request
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
@@ -126,6 +128,35 @@ def condition_wav(path: Path) -> None:
         except OSError:
             pass
         log.warning("Jarvis-Anruf: Audio-Conditioning fehlgeschlagen, sende Original")
+
+
+def finish_call_hook(settings, name: str, record: dict[str, object]) -> None:
+    """Anruf-Ende: fürs Auto-Review vormerken + optional Webhook feuern (01.12.).
+
+    Tristan will nicht jedes Gespräch zurückspielen — die Mitschnitte landen in
+    data/jarvis/review-pending.json, ein Review-Lauf (POST /api/jarvis/review) wertet sie
+    gesammelt aus. Webhook optional über KOPROTOKOLL_JARVIS_CALL_WEBHOOK (fire-and-forget).
+    """
+    from . import jarvis_tasks
+    record = dict(record)
+    jarvis_tasks.add_pending_review(settings, name, record)
+    url = os.environ.get("KOPROTOKOLL_JARVIS_CALL_WEBHOOK", "").strip()
+    if not url:
+        return
+    payload = json.dumps({"name": name, "ts": record.get("ts"),
+                          "question": str(record.get("question", ""))[:1000],
+                          "answer": str(record.get("answer", ""))[:1000],
+                          "outcome": str(record.get("outcome", "done"))}).encode()
+
+    def _post() -> None:
+        try:
+            req = urllib.request.Request(url, data=payload, method="POST",
+                                         headers={"Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=5).close()
+        except Exception as exc:  # noqa: BLE001 – Webhook darf den Anruf nie stören
+            log.info("Jarvis-Call-Webhook fehlgeschlagen (%s)", type(exc).__name__)
+
+    threading.Thread(target=_post, daemon=True).start()
 
 
 def save_call_turn(path: Path, record: dict[str, object]) -> None:
@@ -464,9 +495,13 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
                     raise RuntimeError("Antwortvorbereitung fehlgeschlagen")
             if answer_text:
                 note(answer=answer_text)
+                if call_path is not None:
+                    finish_call_hook(settings, call_path.name, record)
                 yield event("done")
             else:
                 note(outcome="empty_answer")
+                if call_path is not None:
+                    finish_call_hook(settings, call_path.name, record)
                 log.warning("Jarvis-Anruf: leere Antwort, der Antwort-Stream lieferte keinen Text")
                 yield event("error", message="Jarvis hat keine Antwort geliefert.")
     except GeneratorExit:
@@ -479,8 +514,13 @@ def call_events(data: bytes, transcriber: Transcriber, llm: LLM,
                 record["answer"] = answer_text
             record["abgebrochen"] = True
             save_call_turn(call_path, record)
+            finish_call_hook(settings, call_path.name, record)
         log.info("Jarvis-Anruf: clientseitig abgebrochen (Teilantwort: %d Zeichen)", len(answer_text))
         raise
     except Exception as exc:  # noqa: BLE001 – keine Providerdetails oder Inhalte an den Browser geben
         log.warning("Jarvis-Anruf fehlgeschlagen (%s)", type(exc).__name__)
+        if call_path is not None:
+            record["outcome"] = "error"
+            save_call_turn(call_path, record)
+            finish_call_hook(settings, call_path.name, record)
         yield event("error", message="Jarvis konnte diese Frage nicht beantworten. Versuche es noch einmal.")

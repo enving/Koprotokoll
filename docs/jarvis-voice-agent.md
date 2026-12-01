@@ -196,6 +196,19 @@ Details und Felder: [api.md](api.md) (Abschnitt „Anruf im Browser“ / „Exte
 
 Telefonie (eigene Nummer, Agent hebt ab) ist bei Mistral Enterprise-only, nicht self-serve.
 
+## Auto-Feedback nach Anrufen (01.12.)
+
+Tristan will Gespräche nicht zurückspielen müssen. Deshalb: Jeder beendete Anruf (normal,
+abgebrochen, Fehler) wird in `data/jarvis/review-pending.json` vorgemerkt
+(`jarvis_call.finish_call_hook`) und optional an einen Webhook gepostet
+(`KOPROTOKOLL_JARVIS_CALL_WEBHOOK`, fire-and-forget, 5 s Timeout).
+
+- `GET /api/jarvis/review` — Pending-Liste
+- `POST /api/jarvis/review` — startet EINEN T3-Thread im Projekt kompass, der alle pending
+  Mitschnitte (`data/jarvis/calls/*.json`) analysiert, Verbesserungen für den Voice-Agenten
+  vorschlägt und im Kompass einträgt; leert danach die Liste. Gedacht für „einmal täglich"
+  (z. B. per cron/launchd aufrufen) oder on-demand.
+
 ## Offen / Caveats
 
 - **Datenschutz/TKG**: gehosteter Voice-Dienst verarbeitet Sprachdaten bei Mistral — siehe
