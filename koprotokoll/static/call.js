@@ -127,6 +127,12 @@ $("#key-form").addEventListener("submit", (e) => {
   const value = $("#key-input").value.trim();
   if (!value) return;
   saveKey(value);
+  if (!readCookie(KEY_COOKIE)) {
+    // Safari blockiert Cookies ("Alle Cookies blockieren"): Fallback als Lesezeichen mit ?key=
+    notice("Cookie konnte nicht gespeichert werden (Safari blockiert Cookies?). " +
+      "Lösung: speichere diese URL als Lesezeichen: " + `${location.origin}${location.pathname}?key=${encodeURIComponent(value)}`, true);
+    return;
+  }
   checkReady();
 });
 
