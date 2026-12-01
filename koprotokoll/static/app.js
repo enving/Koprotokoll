@@ -78,13 +78,38 @@ function apiKey() {
 }
 function withKey(url) { const k = apiKey(); return k ? `${url}${url.includes("?") ? "&" : "?"}key=${encodeURIComponent(k)}` : url; }
 
+function askKeyInline() {
+  // iOS Safari blockiert prompt() ohne User-Geste — deshalb Inline-Maske statt prompt().
+  if (document.getElementById("login-overlay")) return;
+  const ov = document.createElement("div");
+  ov.id = "login-overlay";
+  ov.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;z-index:99";
+  ov.innerHTML = `<form id="login-form" style="background:var(--panel,#fff);padding:20px;border-radius:12px;display:flex;flex-direction:column;gap:10px;max-width:320px;width:90%">
+    <b>API-Schlüssel nötig</b>
+    <span style="font-size:13px;color:var(--muted,#666)">Dieser Server verlangt einen Schlüssel (kp_…). Er wird als Cookie auf diesem Gerät gespeichert.</span>
+    <input id="login-input" type="password" placeholder="kp_…" autocomplete="off" autocapitalize="off" spellcheck="false" style="padding:8px">
+    <button class="primary" type="submit" style="padding:10px">Speichern</button>
+    <span style="font-size:12px;color:var(--muted,#666)">Tipp: Lesezeichen <code>/login</code> auf diesem Gerät einmal öffnen — dann entfällt die Eingabe.</span>
+  </form>`;
+  document.body.appendChild(ov);
+  ov.querySelector("#login-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const v = ov.querySelector("#login-input").value.trim();
+    if (!v) return;
+    saveKey(v);
+    ov.remove();
+    location.reload();
+  });
+  ov.querySelector("#login-input").focus();
+}
+
 async function api(path, opts = {}, retry = true) {
   const headers = { ...(opts.headers || {}) };
   if (apiKey()) headers.Authorization = `Bearer ${apiKey()}`;
   const res = await fetch(path, { ...opts, headers });
   if (res.status === 401 && retry) {
-    const k = prompt("Dieser Server verlangt einen API-Schlüssel (kp_…):");
-    if (k) { saveKey(k.trim()); return api(path, opts, false); }
+    askKeyInline();
+    throw new Error("API-Schlüssel erforderlich");
   }
   if (!res.ok) {
     let msg = res.statusText;
