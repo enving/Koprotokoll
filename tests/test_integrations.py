@@ -182,6 +182,19 @@ def test_remote_requests_need_api_key(client):
     assert client.get("/openapi.json", headers=REMOTE).status_code == 200
 
 
+def test_remote_requests_accept_api_key_cookie(client):
+    # 01.12.: iPhone-Safari speichert den Key als First-Party-Cookie (10 Jahre) —
+    # localStorage wird nach 7 Tagen geleert, Cookies nicht.
+    key = client.post("/api/keys", json={"name": "iPhone"}).json()["key"]
+    ok = client.get("/api/meetings", headers={**REMOTE, "Cookie": f"koprotokoll_api_key={key}"})
+    assert ok.status_code == 200
+    bad = client.get("/api/meetings", headers={**REMOTE, "Cookie": "koprotokoll_api_key=kp_falsch"})
+    assert bad.status_code == 401
+    listed = client.get("/api/keys").json()
+    entry = next(k for k in listed if k["name"] == "iPhone")
+    client.delete(f"/api/keys/{entry['id']}")
+
+
 def test_require_key_also_locally(client, monkeypatch):
     monkeypatch.setenv("KOPROTOKOLL_REQUIRE_KEY", "1")
     assert client.get("/api/meetings").status_code == 401

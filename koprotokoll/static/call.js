@@ -5,7 +5,19 @@
 "use strict";
 
 const KEY_STORE = "koprotokoll_api_key"; // gleicher Ablageort wie die Haupt-App
+const KEY_COOKIE = "koprotokoll_api_key";
+const COOKIE_MAX_AGE = 10 * 365 * 24 * 3600; // 10 Jahre: iOS Safari loescht localStorage nach 7 Tagen, First-Party-Cookies nicht
 const $ = (sel) => document.querySelector(sel);
+
+function readCookie(name) {
+  const m = document.cookie.match(new RegExp("(?:^|; )" + name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "=([^;]*)"));
+  return m ? decodeURIComponent(m[1]) : "";
+}
+
+function saveKey(value) {
+  try { localStorage.setItem(KEY_STORE, value); } catch { /* Speicher voll: Cookie bleibt */ }
+  document.cookie = `${KEY_COOKIE}=${encodeURIComponent(value)}; max-age=${COOKIE_MAX_AGE}; path=/; samesite=lax`;
+}
 
 // Stimmaktivität: Pegel-Schwellen (RMS), abgestimmt auf Mikrofone mit automatischer
 // Verstärkung. Bewusst konservativ; fehlertolerant statt empfindlich.
@@ -48,7 +60,11 @@ let turnBusy = false;          // läuft gerade eine Antwort?
 let noiseAvg = 0;              // geschätzter Ruhepegel (EMA) — AirPods liefern anderen Pegel als das eingebaute Mikrofon
 let sessionId = "";            // Gesprächs-Sitzung: Verlauf bleibt serverseitig pro Sitzung (30.11.)
 
-function apiKey() { try { return localStorage.getItem(KEY_STORE) || ""; } catch { return ""; } }
+function apiKey() {
+  const c = readCookie(KEY_COOKIE);
+  if (c) return c;
+  try { return localStorage.getItem(KEY_STORE) || ""; } catch { return ""; }
+}
 
 async function api(path, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
@@ -110,7 +126,7 @@ $("#key-form").addEventListener("submit", (e) => {
   e.preventDefault();
   const value = $("#key-input").value.trim();
   if (!value) return;
-  try { localStorage.setItem(KEY_STORE, value); } catch { /* Speicher voll: nur für diese Sitzung */ }
+  saveKey(value);
   checkReady();
 });
 

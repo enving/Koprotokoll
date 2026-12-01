@@ -61,7 +61,21 @@ function speakerName(spk) {
 
 // API-Schlüssel nur nötig, wenn die Oberfläche von einem anderen Rechner aus genutzt wird.
 const KEY_STORE = "koprotokoll_api_key";
-function apiKey() { try { return localStorage.getItem(KEY_STORE) || ""; } catch { return ""; } }
+const KEY_COOKIE = "koprotokoll_api_key";
+const COOKIE_MAX_AGE = 10 * 365 * 24 * 3600; // 10 Jahre: iOS Safari loescht localStorage nach 7 Tagen, First-Party-Cookies nicht
+function readCookie(name) {
+  const m = document.cookie.match(new RegExp("(?:^|; )" + name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "=([^;]*)"));
+  return m ? decodeURIComponent(m[1]) : "";
+}
+function saveKey(value) {
+  try { localStorage.setItem(KEY_STORE, value); } catch { /* ignore */ }
+  document.cookie = `${KEY_COOKIE}=${encodeURIComponent(value)}; max-age=${COOKIE_MAX_AGE}; path=/; samesite=lax`;
+}
+function apiKey() {
+  const c = readCookie(KEY_COOKIE);
+  if (c) return c;
+  try { return localStorage.getItem(KEY_STORE) || ""; } catch { return ""; }
+}
 function withKey(url) { const k = apiKey(); return k ? `${url}${url.includes("?") ? "&" : "?"}key=${encodeURIComponent(k)}` : url; }
 
 async function api(path, opts = {}, retry = true) {
@@ -70,7 +84,7 @@ async function api(path, opts = {}, retry = true) {
   const res = await fetch(path, { ...opts, headers });
   if (res.status === 401 && retry) {
     const k = prompt("Dieser Server verlangt einen API-Schlüssel (kp_…):");
-    if (k) { try { localStorage.setItem(KEY_STORE, k.trim()); } catch { /* ignore */ } return api(path, opts, false); }
+    if (k) { saveKey(k.trim()); return api(path, opts, false); }
   }
   if (!res.ok) {
     let msg = res.statusText;
@@ -1136,8 +1150,10 @@ async function endCaptureView(status) {
   cleanupRecording();
   await loadMeetings();
   if (meetingId) {
-    $("#dlg-record").close();
+    // Erst das Meeting öffnen (setzt den Hash), dann den Dialog schließen –
+    // so kann ein reload dazwischen nicht auf der Listenansicht landen.
     await openMeeting(meetingId);
+    $("#dlg-record").close();
   } else if (status.error) {
     $("#rec-silence-status").textContent = status.error;
   }
@@ -1388,6 +1404,26 @@ $("#bot-form").addEventListener("submit", async (e) => {
 });
 
 // ---------------------------------------------------------- Integrationen
+// Aktives Klassifikations-Label-Set (JSON) – die Klassifikation selbst läuft lokal (#61).
+async function renderLabels() {
+  const box = $("#labels-box");
+  try {
+    const ls = await api("/api/labels");
+    box.replaceChildren(
+      h("p", { class: "muted small" },
+        `Aktives Label-Set: ${ls.source === "standard" ? "Standard (eingebaut)" : ls.source} · Schwelle ${Math.round(ls.threshold * 100)} %`),
+      h("div", { class: "chips" }, ls.labels.map((l) => h("span", {
+        class: "chip",
+        title: [l.description, l.examples?.length ? `Beispiele: ${l.examples.join("; ")}` : null].filter(Boolean).join(" – "),
+      }, l.name))),
+      h("p", { class: "muted small" },
+        "Eigenes Set: labels.json im Datenordner oder Pfad in KOPROTOKOLL_LABELS_FILE. Schema und Anleitung: docs/einrichtung.md („Eigene Klassifikation“); Beispiel: labels.example.json im Repo."));
+  } catch (err) {
+    box.replaceChildren(h("p", { role: "alert" }, err.message),
+      h("button", { onclick: renderLabels }, "Erneut laden"));
+  }
+}
+
 async function openIntegrations() {
   showView("integrations");
   // pushState statt replaceState: Die Zurück-Taste des Browsers führt zurück (route() bei hashchange).
@@ -1396,7 +1432,7 @@ async function openIntegrations() {
   const err = params.get("google_error") || params.get("microsoft_error");
   if (err) alert(`Anmeldung abgebrochen: ${err}`);
   renderBots();
-  await Promise.all([renderGoogle(), renderMicrosoft(), renderEmail(), renderSources(), renderKeys(), renderHooks()]);
+  await Promise.all([renderGoogle(), renderMicrosoft(), renderEmail(), renderLabels(), renderSources(), renderKeys(), renderHooks()]);
 }
 
 async function renderEmail() {

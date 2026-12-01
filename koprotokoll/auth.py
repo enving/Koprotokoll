@@ -121,7 +121,9 @@ def presented_key(request: Request) -> str | None:
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
-    return request.headers.get("x-api-key") or request.query_params.get("key")
+    return (request.headers.get("x-api-key")
+            or request.query_params.get("key")
+            or request.cookies.get("koprotokoll_api_key"))
 
 
 def require_auth(request: Request) -> None:
