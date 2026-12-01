@@ -61,8 +61,16 @@ def save_tasks(settings, entries: list[dict]) -> None:
 
 def public(entry: dict) -> dict:
     """Sicht für den externen Agenten: keine lokalen Pfade, keine PIDs, keine Secrets."""
-    return {k: entry.get(k, "") for k in
-            ("id", "engine", "task", "status", "title", "link", "result", "started", "finished")}
+    out = {k: entry.get(k, "") for k in
+           ("id", "engine", "task", "status", "title", "link", "result", "started", "finished")}
+    if entry.get("hinweis"):
+        out["hinweis"] = entry["hinweis"]
+    return out
+
+
+def _norm_task(task: str) -> str:
+    import re
+    return re.sub(r"\s+", " ", task.lower()).strip()
 
 
 def _new_entry(task: str, engine: str) -> dict:
@@ -73,7 +81,12 @@ def _new_entry(task: str, engine: str) -> dict:
 
 
 def _start_t3(settings, entry: dict, project: str) -> None:
-    out = jarvis_t3.run_t3(settings, ["start", "--json", project or jarvis_t3.project_arg(settings), "-"],
+    # kurzer, sprechbarer Titel fürs Thread (Voice-Agent nennt nie die lange threadId)
+    import re
+    title = re.sub(r"\s+", " ", entry["task"].splitlines()[0]).strip()[:60]
+    out = jarvis_t3.run_t3(settings,
+                           ["start", "--json", "--title", title,
+                            project or jarvis_t3.project_arg(settings), "-"],
                            stdin=entry["task"])
     thread = (out or {}).get("thread") or out or {}
     entry["thread_id"] = str(thread.get("threadId") or "")
@@ -120,6 +133,16 @@ def start_task(settings, task: str, engine: str = "t3", project: str = "") -> di
     """
     if engine not in ENGINES:
         raise ValueError(f"Unbekannte Engine: {engine!r} (erlaubt: {', '.join(ENGINES)})")
+    # Duplikat-Schutz: gleicher Auftrag (normalisiert) läuft bereits seit < 5 min
+    # → denselben Eintrag zurückgeben, statt einen neuen Thread zu starten.
+    norm = _norm_task(task)
+    for existing in load_tasks(settings):
+        if (existing.get("engine") == engine and _norm_task(existing.get("task", "")) == norm
+                and existing.get("status") not in TERMINAL_STATES
+                and time.time() - float(existing.get("started") or 0) < 300):
+            existing = dict(existing)
+            existing["hinweis"] = "Dieser Auftrag läuft bereits (gleiche ID) — nicht erneut starten."
+            return existing
     project = jarvis_t3.resolve_project(settings, project, task)
     entry = _new_entry(task, engine)
     entry["project"] = project

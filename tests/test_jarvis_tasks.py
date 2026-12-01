@@ -147,7 +147,7 @@ def test_start_task_errät_projekt_aus_text(tmp_path, monkeypatch):
 
     def fake_run_t3(settings, args, stdin="", timeout=45):
         if args[0] == "start":
-            seen["project"] = args[2]
+            seen["project"] = args[-2]
             return fake_run_t3_start()
         return None
 
@@ -164,7 +164,7 @@ def test_start_task_projektname_trennt_kompass_von_kompass_code(tmp_path, monkey
 
     def fake_run_t3(settings, args, stdin="", timeout=45):
         if args[0] == "start":
-            seen["project"] = args[2]
+            seen["project"] = args[-2]
             return fake_run_t3_start()
         return None
 
@@ -180,18 +180,18 @@ def test_start_task_projekt_per_name_oder_pfad(tmp_path, monkeypatch):
 
     def fake_run_t3(settings, args, stdin="", timeout=45):
         if args[0] == "start":
-            seen["project"] = args[2]
+            seen["project"] = args[-2]
             return fake_run_t3_start()
         return None
 
     monkeypatch.setattr(jarvis_t3, "run_t3", fake_run_t3)
     s = Settings(data_dir=tmp_path / "data", jarvis_enabled=True, jarvis_workdir=str(tmp_path))
-    jarvis_tasks.start_task(s, "irgendein auftrag", engine="t3", project="KOMPASS")
+    jarvis_tasks.start_task(s, "auftrag eins", engine="t3", project="KOMPASS")
     assert seen["project"] == str(root / "kompass")
-    jarvis_tasks.start_task(s, "irgendein auftrag", engine="t3", project="/tmp/woanders")
+    jarvis_tasks.start_task(s, "auftrag zwei", engine="t3", project="/tmp/woanders")
     assert seen["project"] == "/tmp/woanders"
     # kein Treffer im Text → Default (workdir)
-    jarvis_tasks.start_task(s, "irgendein auftrag ohne projektbezug", engine="t3")
+    jarvis_tasks.start_task(s, "auftrag drei ohne projektbezug", engine="t3")
     assert seen["project"] == str(tmp_path)
 
 
@@ -217,3 +217,39 @@ def test_endpoint_latest_liefert_neuesten_auftrag(tmp_path, monkeypatch):
         assert latest.status_code == 200
         assert latest.json()["id"] == r2.json()["id"]
         assert latest.json()["task"] == "Zweiter Auftrag."
+
+
+def test_start_task_dedup_lleich_laufenden_auftrag(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run_t3(settings, args, stdin="", timeout=45):
+        calls.append(args)
+        return fake_run_t3_start()
+
+    monkeypatch.setattr(jarvis_t3, "run_t3", fake_run_t3)
+    s = Settings(data_dir=tmp_path / "data", jarvis_enabled=True)
+    e1 = jarvis_tasks.start_task(s, "Schreib die Übergabe.md fertig.", engine="t3")
+    e2 = jarvis_tasks.start_task(s, "  schreib die übergabe.md   fertig. ", engine="t3")
+    assert e2["id"] == e1["id"] and "bereits" in e2.get("hinweis", "")
+    assert len(calls) == 1  # kein zweiter Thread gestartet
+    assert jarvis_tasks.public(e2).get("hinweis")
+
+
+def test_start_task_titel_und_fuzzy_projekt(tmp_path, monkeypatch):
+    root = _dev_root(tmp_path, monkeypatch, "koprotokoll")
+    seen = {}
+
+    def fake_run_t3(settings, args, stdin="", timeout=45):
+        if args[0] == "start":
+            seen["args"] = args
+            return fake_run_t3_start()
+        return None
+
+    monkeypatch.setattr(jarvis_t3, "run_t3", fake_run_t3)
+    s = Settings(data_dir=tmp_path / "data", jarvis_enabled=True)
+    jarvis_tasks.start_task(s, "Schreib die Übergabe.md fertig. Zweiter Satz.", engine="t3",
+                            project="Q-Protokoll")  # verhört → fuzzy match
+    args = seen["args"]
+    assert "--title" in args
+    assert args[args.index("--title") + 1] == "Schreib die Übergabe.md fertig. Zweiter Satz."[:60]
+    assert args[-2] == str(root / "koprotokoll")

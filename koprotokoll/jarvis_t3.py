@@ -185,10 +185,18 @@ def known_projects() -> list[tuple[str, Path]]:
 
 
 def _project_by_name(name: str) -> Path | None:
+    """Projekt per Name finden: exakt, sonst fuzzy (STT verhört Namen gern, z. B. „Q-Protokoll“)."""
+    import difflib
     name = name.lower().strip()
-    for known, path in known_projects():
-        if known == name:
+    known = known_projects()
+    for k, path in known:
+        if k == name:
             return path
+    matches = difflib.get_close_matches(name, [k for k, _ in known], n=1, cutoff=0.62)
+    if matches:
+        for k, path in known:
+            if k == matches[0]:
+                return path
     return None
 
 
@@ -202,7 +210,8 @@ def resolve_project(settings, project: str = "", task: str = "") -> str:
         if project.startswith(("/", "~", ".")) or Path(project).expanduser().is_dir():
             return str(Path(project).expanduser())
         hit = _project_by_name(project)
-        return str(hit) if hit else project
+        # Unbekannter Name (verhallt) → leer, damit das Default greift statt t3-Fehler
+        return str(hit) if hit else ""
     text = (task or "").lower()
     best: tuple[int, Path] | None = None
     for name, path in known_projects():

@@ -132,6 +132,19 @@ TTS `voxtral-mini-tts-latest` (empfohlen) vs. `…-tts-3`/`…-3-0`/`…-2603`. 
 „Tristan-neu" stellen — das ist serverseitig (v10) ohnehin so konfiguriert. Plus: `task_id="latest"`
 in `jarvis_auftrag_status` und Feld-Alias `auftrag` in `jarvis_auftrag` (Commit `b6036cd`), damit
 der Agent eine verlorene Auftrags-ID nicht zum Gesprächsbruch eskaliert.
+
+**Log-Analyse 01.12. ~10:40 (voice-tasks.json):** Voice-Call um 10:33–10:37 startete 5× fast
+denselben Auftrag („Repository für Kobetriebssystem…“ — STT verhört „Kobetriebssystem“ zu
+„Korruptionssysteme“, „Koprotokoll“ zu „Q-Protokoll“), weil der Agent die Antwort nicht verstand
+und retrierte. Fixes (Agent v11 + Koprotokoll): (1) Duplikat-Schutz in `start_task` — gleicher
+Auftrag (normalisiert) < 5 min laufend → gleiche ID + `hinweis: läuft bereits` zurück (live via
+Tunnel verifiziert); (2) `t3 thread start --title <erste Zeile, max 60 Zeichen>` — der Thread trägt
+einen sprechbaren Namen; (3) fuzzy Projekt-Matching (`Q-Protokoll` → `koprotokoll` via difflib);
+(4) Agent-Instructions: nie Thread-IDs vorlesen, nur den kurzen Titel nennen; Repo-Namen
+(Koprotokoll, Kodiktat, Kobetriebssystem, ghost_blogging, deck-studio, kompass) im STT-Bias.
+**Wichtig:** Die Anruf-UI schreibt Modell-Wahl zurück in die Agent-Konfig (v10 hatte STT
+`…-realtime-2602` Preview, LLM medium, Bias leer, Delay 400 — daher der Qualitätsabfall).
+Bewusst in der UI nur stable „Realtime 3.0" wählen oder serverseitig setzen (PUT → v11).
 Agent-Updates nur per **PUT** `/v1/audio/agents/<id>` (PATCH ist 405); PUT kann Connector-Credentials
 kicken → danach `user/activate` + `tools?refresh=true` prüfen.
 
