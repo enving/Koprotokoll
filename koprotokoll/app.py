@@ -1787,6 +1787,10 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
                         path="/", samesite="lax", secure=secure, httponly=True)
         return resp
 
+    @public.get("/anruf", include_in_schema=False)
+    def anruf_redirect():
+        return RedirectResponse("/anruf.html", status_code=303)
+
     @public.get("/", include_in_schema=False)
     @public.get("/index.html", include_in_schema=False)
     def index_html():
