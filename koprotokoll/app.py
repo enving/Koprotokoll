@@ -1766,6 +1766,27 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         out.sort(key=lambda x: x["start"])
         return out
 
+    @public.get("/login", include_in_schema=False)
+    def login(request: Request, next: str = "/"):
+        """Setzt den stabilen API-Key als 10-Jahres-Cookie und leitet weiter (01.12.).
+
+        Nur aus Loopback/eigenem Tailnet — sonst könnte ein fremder Link den Key
+        als Cookie setzen. Ein Safari-Lesezeichen auf /login genügt dann auf Mac und
+        iPhone (iCloud-Sync), der Key muss nie eingegeben werden.
+        """
+        if not auth.is_local(request):
+            raise HTTPException(403, "Nur aus dem eigenen Tailnet erreichbar.")
+        auth.ensure_stable_api_key(db)
+        key = auth.keychain_key()
+        if not key:
+            raise HTTPException(500, "Kein API-Schlüssel im Schlüsselbund.")
+        target = next if next.startswith("/") and not next.startswith("//") else "/"
+        resp = RedirectResponse(target, status_code=303)
+        secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+        resp.set_cookie("koprotokoll_api_key", key, max_age=10 * 365 * 24 * 3600,
+                        path="/", samesite="lax", secure=secure, httponly=True)
+        return resp
+
     @public.get("/", include_in_schema=False)
     @public.get("/index.html", include_in_schema=False)
     def index_html():

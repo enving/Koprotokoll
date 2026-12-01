@@ -195,6 +195,25 @@ def test_remote_requests_accept_api_key_cookie(client):
     client.delete(f"/api/keys/{entry['id']}")
 
 
+def test_login_sets_long_lived_cookie_only_from_tailnet(client):
+    # 01.12.: /login setzt den stabilen Key als 10-Jahres-Cookie — ein Lesezeichen
+    # genügt auf Mac und iPhone (iCloud-Sync), Key-Eingabe entfällt.
+    from koprotokoll import auth
+    tailnet = {"X-Forwarded-For": "100.94.78.9"}
+    r = client.get("/login", headers=tailnet, follow_redirects=False)
+    assert r.status_code == 303
+    cookie = r.headers["set-cookie"]
+    assert "koprotokoll_api_key=kp_" in cookie and "Max-Age=315360000" in cookie
+    key = auth.keychain_key()
+    assert key and f"koprotokoll_api_key={key}" in cookie
+    # extern ohne Tailnet-IP: 403, kein Cookie
+    r = client.get("/login", headers=REMOTE, follow_redirects=False)
+    assert r.status_code == 403 and "set-cookie" not in r.headers
+    # mit gesetztem Cookie ist der API-Zugriff von extern schlüssel- äquivalent
+    ok = client.get("/api/meetings", headers={**REMOTE, "Cookie": f"koprotokoll_api_key={key}"})
+    assert ok.status_code == 200
+
+
 def test_require_key_also_locally(client, monkeypatch):
     monkeypatch.setenv("KOPROTOKOLL_REQUIRE_KEY", "1")
     assert client.get("/api/meetings").status_code == 401
