@@ -68,7 +68,7 @@ Thread-Tools und offene Fragen: `jarvis_threads` zeigt Threads mit `pendingReque
 Per Sprache kann der Voice-Agent eine solche Frage nicht im T3-UI beantworten —
 `jarvis_thread_antwort` reicht die Antwort nur als nächsten Turn ein (Blockade bleibt bestehen,
 siehe Screenshot „User Input needed“). Deshalb meldet das Tool jetzt `status`/`pendingRequestCount`/
-`hinweis` zurück, und der Agent (v3, ab 01.12. v5) weist Tristan an, die Frage im T3-UI zu
+`hinweis` zurück, und der Agent (v3, ab 01.12. v6) weist Tristan an, die Frage im T3-UI zu
 beantworten. Verifiziert live 30.11.: `call_tool jarvis_threads` über den Mistral-Connector
 lieferte die Threads. Agent „Jarvis (lokal)“ ist auf v5 (Projekt-Parameter, T3-UI-Hinweis,
 Schreibweisen Enwing/Hannes, STT-Auto + context_bias).
@@ -114,12 +114,14 @@ curl -X POST https://api.mistral.ai/v1/connectors/<cid>/user/activate -H "Author
 curl "https://api.mistral.ai/v1/connectors/<cid>/tools?refresh=true" -H "Authorization: Bearer $MISTRAL_API_KEY"
 ```
 Aktueller Stand 01.12.: Tunnel `https://processor-normal-mighty-eight.trycloudflare.com`, alle
-10 Tools antworten darüber. Agent „Jarvis (lokal)“ ist auf **v5**: `stt.language=null` (auto) +
-`stt.context_bias` mit Eigennamen (Jarvis, Kompass, Koprotokoll, Enwing, Hannes …) und
-Sprachwörtern (Deutsch, English, German, Dutch …). Grund: In der Le-Chat-Anruf-UI stand die
-Sprache auf „Deutsch" — englische Ansage „I'm speaking English" wurde als „I'm speaking Dutch"
-transkribiert. Abhilfe: im Anruf-UI Sprache auf „Auto" stellen (serverseitig ist auto gesetzt,
-die UI-Pin überstimmt aber offenbar), plus context_bias gegen die häufigsten Verhörer.
+10 Tools antworten darüber. Agent „Jarvis (lokal)“ ist auf **v6**: `stt.language=null` (auto) +
+`stt.context_bias` nur mit deutschen Eigen-/Fachwörtern (Jarvis, Kompass, Koprotokoll, Enwing,
+Hannes, T3, Thread, Aufgabe, Auftrag, …). **Vorsicht:** Sprachwörter (English/German/Dutch) im
+Bias führen zu exactly dem Gegenteil — v5 transkribierte „Starte einen T3-Thread…" teilweise
+als Hindi, und mit UI-Pin „Deutsch" kam englisches „I'm speaking English" als „Dutch" an.
+Regel: Bias nur Eigennamen/Fachbegriffe der Zielsprache; im Anruf-UI Sprache passend zur
+Gesprächssprache einstellen („Auto"/„Deutsch"/„English"). STT-Modell war durchgehend
+`voxtral-mini-transcribe-realtime-3` (v2–v6), das Modell ist nicht das Problem.
 Agent-Updates nur per **PUT** `/v1/audio/agents/<id>` (PATCH ist 405); PUT kann Connector-Credentials
 kicken → danach `user/activate` + `tools?refresh=true` prüfen.
 
