@@ -1775,7 +1775,14 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         iPhone (iCloud-Sync), der Key muss nie eingegeben werden.
         """
         if not auth.is_local(request):
-            raise HTTPException(403, "Nur aus dem eigenen Tailnet erreichbar.")
+            return HTMLResponse(
+                "<h1>Nicht im eigenen Tailnet</h1>"
+                "<p>Dieses Gerät ist für Koprotokoll nicht als eigenes Gerät erkannt. "
+                "Bitte über die Tailnet-Adresse öffnen: <code>https://mac.taile015c0.ts.net/login</code> "
+                "(Tailscale auf dem iPhone verbunden?)</p>"
+                f"<p style='color:#888'>Client: {request.client.host if request.client else '?'}, "
+                f"X-Forwarded-For: {request.headers.get('x-forwarded-for', '-')}</p>",
+                status_code=403, headers={"Cache-Control": "no-store"})
         auth.ensure_stable_api_key(db)
         key = auth.keychain_key()
         if not key:
@@ -1790,6 +1797,24 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
     @public.get("/anruf", include_in_schema=False)
     def anruf_redirect():
         return RedirectResponse("/anruf.html", status_code=303)
+
+    @public.get("/status", include_in_schema=False)
+    def status_page(request: Request):
+        """Diagnose-Seite fürs iPhone: zeigt, als was der Server das Gerät sieht."""
+        host = request.client.host if request.client else "?"
+        fwd = request.headers.get("x-forwarded-for", "-")
+        trusted = auth.is_local(request)
+        has_cookie = bool(request.cookies.get("koprotokoll_api_key"))
+        html = f"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Koprotokoll Status</title><body style="font-family:system-ui;max-width:34em;margin:2em auto;padding:0 1em">
+<h1>Status</h1><ul>
+<li>Client-IP: <code>{host}</code></li>
+<li>X-Forwarded-For: <code>{fwd}</code></li>
+<li>eigenes Gerät (Tailnet/Loopback): <b>{'ja' if trusted else 'NEIN'}</b></li>
+<li>Login-Cookie gesetzt: <b>{'ja' if has_cookie else 'nein'}</b></li>
+</ul><p><a href="/login">Login (Cookie setzen)</a> · <a href="/">Hauptseite</a> · <a href="/anruf.html">Jarvis anrufen</a></p>
+</body>"""
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
     @public.get("/", include_in_schema=False)
     @public.get("/index.html", include_in_schema=False)
