@@ -32,6 +32,14 @@ log = logging.getLogger(__name__)
 
 STATE_FILE = "voice-tasks.json"
 MAX_TASKS_KEPT = 100
+# Abschlusstext eines T3-Threads: längere Antworten werden gekürzt; der Rest steht im Thread
+# (jarvis_thread_lesen). 1500 Zeichen reichten für eine Aufgabenliste mit Status nicht (03.12.).
+RESULT_MAX = 6000
+# Dem Thread mitgegeben, weil seine Antwort ein Sprach-Agent vorliest oder weitergibt.
+ANTWORT_HINWEIS = (
+    "\n\n---\nHinweis zur Antwort: Sie wird an einen Assistenten weitergegeben, der sie auswertet "
+    "oder vorliest. Antworte am Ende kompakt — Fließtext oder kurze Liste, keine Tabellen, "
+    "höchstens etwa 2500 Zeichen — und nenne das Wichtigste zuerst.")
 ENGINES = ("t3", "vibe")
 TERMINAL_STATES = jarvis_t3.TERMINAL_STATES
 
@@ -63,6 +71,8 @@ def public(entry: dict) -> dict:
     """Sicht für den externen Agenten: keine lokalen Pfade, keine PIDs, keine Secrets."""
     out = {k: entry.get(k, "") for k in
            ("id", "engine", "task", "status", "title", "link", "result", "started", "finished")}
+    if entry.get("thread_id"):
+        out["thread_id"] = entry["thread_id"]
     if entry.get("hinweis"):
         out["hinweis"] = entry["hinweis"]
     return out
@@ -134,7 +144,7 @@ def _start_t3(settings, entry: dict, project: str) -> None:
     out = jarvis_t3.run_t3(settings,
                            ["start", "--json", "--title", title,
                             project or jarvis_t3.project_arg(settings), "-"],
-                           stdin=entry["task"])
+                           stdin=entry["task"] + ANTWORT_HINWEIS)
     thread = (out or {}).get("thread") or out or {}
     entry["thread_id"] = str(thread.get("threadId") or "")
     entry["link"] = str(thread.get("link") or "")
@@ -212,7 +222,11 @@ def _t3_result(settings, entry: dict) -> bool:
     status = (out.get("thread") or {}).get("status")
     if status in TERMINAL_STATES:
         messages = [m for m in out.get("messages", []) if m.get("role") == "assistant"]
-        entry["result"] = (messages[-1].get("text", "") if messages else "").strip()[:1500]
+        text = (messages[-1].get("text", "") if messages else "").strip()
+        entry["result"] = text[:RESULT_MAX]
+        if len(text) > RESULT_MAX:
+            entry["hinweis"] = (f"Ergebnis gekürzt ({RESULT_MAX} von {len(text)} Zeichen) — die "
+                                "vollständige Antwort steht im Thread (jarvis_thread_lesen).")
         entry["status"] = status
         entry["finished"] = round(time.time(), 3)
         return True

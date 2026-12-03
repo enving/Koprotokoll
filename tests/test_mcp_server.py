@@ -48,8 +48,8 @@ def test_voice_tools_sind_registriert():
 
     tools = anyio.run(mcp_server.server.list_tools)
     names = {t.name for t in tools}
-    assert {"jarvis_auftrag", "jarvis_auftrag_status",
-            "jarvis_threads", "jarvis_thread_antwort"} <= names
+    assert {"jarvis_auftrag", "jarvis_auftrag_status", "jarvis_threads", "jarvis_thread_antwort",
+            "jarvis_thread_lesen"} <= names
 
 
 def test_jarvis_threads_filtert_offene_fragen(monkeypatch):
@@ -160,3 +160,93 @@ def test_jarvis_auftrag_akzeptiert_auftrag_alias(monkeypatch):
     # beide leer → Fehler statt Request
     out2 = mcp_server.jarvis_auftrag()
     assert out2.get("status") == "error" and len(seen) == 1
+
+
+# ------------------------------------------------------- Sprach-Agenten (03.12.): IDs, Warten, Lesen
+def test_jarvis_auftrag_verlangt_statusabfrage_ohne_vorlesen(monkeypatch):
+    monkeypatch.setattr(mcp_server, "_call",
+                        lambda *a, **k: {"id": "d" * 32, "status": "running", "title": "Test"})
+    out = mcp_server.jarvis_auftrag("Test-Thread mit Begrüßung.")
+    assert "nicht vorlesen" in out["hinweis"] and "jarvis_auftrag_status" in out["hinweis"]
+    assert out["status"] == "running"  # kein Warten beim Start, nur der Hinweis
+
+
+def test_jarvis_auftrag_dedup_hinweis_bleibt_erhalten(monkeypatch):
+    monkeypatch.setattr(mcp_server, "_call", lambda *a, **k: {
+        "id": "e" * 32, "status": "running", "hinweis": "Dieser Auftrag läuft bereits"})
+    out = mcp_server.jarvis_auftrag("Noch einmal.")
+    assert out["hinweis"].startswith("Dieser Auftrag läuft bereits") and "nicht vorlesen" in out["hinweis"]
+
+
+def test_jarvis_auftrag_status_wartet_auf_laufenden_auftrag(monkeypatch):
+    calls = []
+    sleeps = []
+    statuses = iter(["running", "running", "completed"])
+
+    def fake_call(method, path, body=None):
+        calls.append(path)
+        return {"id": "f" * 32, "status": next(statuses, "completed"),
+                "result": "ok" if len(calls) == 3 else ""}
+
+    monkeypatch.setattr(mcp_server, "_call", fake_call)
+    monkeypatch.setattr(mcp_server.time, "sleep", sleeps.append)
+    out = mcp_server.jarvis_auftrag_status("f" * 32, warten=10)
+    assert out["status"] == "completed" and out["result"] == "ok"
+    assert len(calls) == 3 and sum(sleeps) == 4
+    assert "hinweis" not in out
+
+
+def test_jarvis_auftrag_status_nach_zeitlimit_mit_hinweis(monkeypatch):
+    calls = []
+
+    def fake_call(method, path, body=None):
+        calls.append(path)
+        return {"id": "g" * 32, "status": "running"}
+
+    monkeypatch.setattr(mcp_server, "_call", fake_call)
+    monkeypatch.setattr(mcp_server.time, "sleep", lambda s: None)
+    out = mcp_server.jarvis_auftrag_status("g" * 32, warten=3)
+    assert out["status"] == "running" and "läuft noch" in out["hinweis"]
+    assert len(calls) == 3  # 0 s, 2 s, 3 s
+    # warten=0 → genau ein Abruf
+    calls.clear()
+    mcp_server.jarvis_auftrag_status("g" * 32, warten=0)
+    assert len(calls) == 1
+
+
+def test_jarvis_thread_lesen_liefert_letzte_antwort(monkeypatch):
+    import json as jsonlib
+
+    class FakeRun:
+        returncode = 0
+        stdout = jsonlib.dumps({
+            "thread": {"title": "Bildtest", "status": "completed", "pendingRequestCount": 0},
+            "messages": [{"role": "user", "text": "Frage"},
+                         {"role": "assistant", "text": "Erste Antwort"},
+                         {"role": "assistant", "text": "Letzte Antwort"}]})
+
+    seen = []
+    monkeypatch.setattr("koprotokoll.mcp_server.subprocess.run",
+                        lambda cmd, **kw: (seen.append(cmd), FakeRun())[1])
+    out = mcp_server.jarvis_thread_lesen("t9")
+    assert out["antwort"] == "Letzte Antwort" and out["status"] == "completed"
+    assert out["gekuerzt"] is False and out["title"] == "Bildtest"
+    assert seen[0][2:5] == ["show", "--json", "t9"]
+
+    # Kürzung auf max_chars
+    lang = type("L", (), {"returncode": 0, "stdout": jsonlib.dumps(
+        {"thread": {"status": "completed"}, "messages": [{"role": "assistant", "text": "y" * 500}]})})
+    monkeypatch.setattr("koprotokoll.mcp_server.subprocess.run", lambda cmd, **kw: lang())
+    kurz = mcp_server.jarvis_thread_lesen("t9", max_chars=200)
+    assert len(kurz["antwort"]) == 200 and kurz["gekuerzt"] is True
+
+    class Leer:
+        returncode = 0
+        stdout = jsonlib.dumps({"thread": {"status": "running"}, "messages": []})
+
+    monkeypatch.setattr("koprotokoll.mcp_server.subprocess.run", lambda cmd, **kw: Leer())
+    assert "noch keine" in mcp_server.jarvis_thread_lesen("t9")["hinweis"].lower()
+    # nicht erreichbar
+    monkeypatch.setattr("koprotokoll.mcp_server.subprocess.run",
+                        lambda cmd, **kw: type("R", (), {"returncode": 1, "stdout": ""})())
+    assert "error" in mcp_server.jarvis_thread_lesen("t9")

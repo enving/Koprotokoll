@@ -53,10 +53,22 @@ Die beiden Jarvis-Tools (in `koprotokoll/mcp_server.py`):
 
 | Tool | Macht |
 |---|---|
-| `jarvis_auftrag(task, engine="t3"\|"vibe", project="")` | POST `/api/jarvis/task` → sofort `{"id", "status": "running", …}`; `project` als Name („kompass“) oder Pfad, bei leer wird der Projektname aus dem Auftragstext erraten |
-| `jarvis_auftrag_status(task_id)` | GET `/api/jarvis/task/{id}` → `status` + `result` |
+| `jarvis_auftrag(task, engine="t3"\|"vibe", project="")` | POST `/api/jarvis/task` → sofort `{"id", "status": "running", …}` plus `hinweis`: ID nicht vorlesen, sofort Status abrufen. `project` als Name („kompass“) oder Pfad, bei leer wird der Projektname aus dem Auftragstext erraten |
+| `jarvis_auftrag_status(task_id, warten=20)` | GET `/api/jarvis/task/{id}` → `status` + `result` (+ `thread_id`); läuft der Auftrag noch, wartet das Tool bis zu `warten` Sekunden — kurze Aufträge kommen mit einem Aufruf zurück |
 | `jarvis_threads(nur_offene_fragen=True)` | T3-Threads auf dem Mac; Default nur laufende mit offenen Nutzerfragen (`pendingRequestCount > 0`) — dort wartet ein Agent auf Antwort |
 | `jarvis_thread_antwort(thread_id, antwort)` | Headless `t3 thread send --json`; Antwort geht als nächster Turn ein. Offene Nutzerfrage (`pendingRequestCount > 0` in der Antwort) wird dadurch NICHT zugestellt — die muss im T3-UI-Eingabefeld beantwortet werden |
+| `jarvis_thread_lesen(thread_id, max_chars=6000)` | Letzte Antwort eines T3-Threads (`t3 thread show --json`): `title`, `status`, `pendingRequestCount`, `antwort`, `gekuerzt` — nach `jarvis_thread_antwort` oder bei gekürztem Auftragsergebnis |
+
+**Antworten für Sprach-Agenten (03.12., nach den ersten Tests mit der Mistral-Vibe-App):** Der
+Agent las die 32-stellige Auftrags-ID vor, fragte nach, ob er den Status prüfen solle, und bei einer
+Tabelle mit 13 Aufgaben war das Ergebnis nach 1500 Zeichen abgeschnitten (drei Nachfragen, zweiter
+Thread). Deshalb: Ergebnisgrenze 6000 Zeichen mit Kürzungshinweis (`RESULT_MAX` in `jarvis_tasks.py`),
+der T3-Thread bekommt den Auftrag mit der Aufforderung zu kompakter Antwort ohne Tabellen
+(`ANTWORT_HINWEIS`), `jarvis_auftrag` liefert den Hinweis „ID nicht vorlesen, sofort Status abrufen“,
+und `jarvis_auftrag_status` wartet bis zu 20 s auf das Ergebnis. Antworten aus bestehenden Threads
+liest `jarvis_thread_lesen` — vorher behalf sich der Agent damit, den Thread eine Datei auf den
+Schreibtisch schreiben zu lassen. Bilder aus Vibe nur als lokalen Dateipfad übergeben: die URL eines
+erzeugten Bildes ist nicht öffentlich erreichbar (Azure „PublicAccessNotPermitted“).
 
 Projektauswahl (30.11., Tristan: „immer im selben Projekt gelandet“): `start_task` löst
 `project` über `jarvis_t3.resolve_project` auf — expliziter Name/Pfad gewinnt, sonst
@@ -114,7 +126,10 @@ curl -X POST https://api.mistral.ai/v1/connectors/<cid>/user/activate -H "Author
 curl "https://api.mistral.ai/v1/connectors/<cid>/tools?refresh=true" -H "Authorization: Bearer $MISTRAL_API_KEY"
 ```
 Aktueller Stand 01.12.: Tunnel `https://processor-normal-mighty-eight.trycloudflare.com`, alle
-10 Tools antworten darüber. Agent „Jarvis (lokal)“ ist auf **v6**: `stt.language=null` (auto) +
+10 Tools antworten darüber. **Abgelöst am 03.12.:** fester Hostname
+`https://jarvis.holladiewaldfee.party/mcp/` (Public Hostname am benannten Tunnel `ki-stack`,
+Ziel `http://127.0.0.1:8000`, in Cloudflare angelegt); der Quick Tunnel läuft nicht mehr. Der
+Connector in der Mistral-Vibe-App zeigt auf diese Adresse, 11 Tools antworten darüber. Agent „Jarvis (lokal)“ ist auf **v6**: `stt.language=null` (auto) +
 `stt.context_bias` nur mit deutschen Eigen-/Fachwörtern (Jarvis, Kompass, Koprotokoll, Enving,
 Hannes, T3, Thread, Aufgabe, Auftrag, …). **Vorsicht:** Sprachwörter (English/German/Dutch) im
 Bias führen zu exactly dem Gegenteil — v5 transkribierte „Starte einen T3-Thread…" teilweise

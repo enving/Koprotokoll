@@ -45,7 +45,8 @@ def test_t3_auftrag_startet_thread_und_status_holt_ergebnis(tmp_path, monkeypatc
 
     # Die öffentliche Sicht enthält keine lokalen Pfade/PIDs/Secrets.
     pub = jarvis_tasks.public(entry)
-    assert set(pub) == {"id", "engine", "task", "status", "title", "link", "result", "started", "finished"}
+    assert set(pub) == {"id", "engine", "task", "status", "title", "link", "result", "started",
+                        "finished", "thread_id"}
     assert "run_dir" not in pub and "pid" not in pub
 
     # Zustand liegt in der eigenen Datei — Mitschnitte der Anruf-Delegation bleiben unberührt.
@@ -300,3 +301,48 @@ def test_ensure_stable_api_key_keychain(tmp_path, monkeypatch):
     keys = db2.list_api_keys()
     assert len(keys) == 1 and keys[0]["name"] == auth.KEYCHAIN_NAME
     assert writes and writes[0].startswith("kp_")
+
+
+# ------------------------------------------------------- Antworten für Sprach-Agenten (03.12.)
+def test_langes_ergebnis_wird_gekuerzt_und_verweist_auf_thread(tmp_path, monkeypatch):
+    long_text = "x" * (jarvis_tasks.RESULT_MAX + 500)
+    monkeypatch.setattr(jarvis_t3, "run_t3", lambda settings, args, stdin="", timeout=45:
+                        fake_run_t3_start() if args[0] == "start" else
+                        {"thread": {"status": "completed"},
+                         "messages": [{"role": "assistant", "text": long_text}]})
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True)
+    entry = jarvis_tasks.start_task(s, "Liste alles auf.", engine="t3")
+    done = jarvis_tasks.task_status(s, entry["id"])
+    assert done["status"] == "completed"
+    assert len(done["result"]) == jarvis_tasks.RESULT_MAX
+    assert "jarvis_thread_lesen" in done["hinweis"]
+    # Die vollständige Antwort lag deutlich über dem alten Limit von 1500 Zeichen.
+    assert jarvis_tasks.RESULT_MAX > 1500
+    assert jarvis_tasks.public(done)["thread_id"] == "abc123"
+
+
+def test_kurzes_ergebnis_bleibt_unverändert_ohne_hinweis(tmp_path, monkeypatch):
+    monkeypatch.setattr(jarvis_t3, "run_t3", lambda settings, args, stdin="", timeout=45:
+                        fake_run_t3_start() if args[0] == "start" else
+                        {"thread": {"status": "completed"},
+                         "messages": [{"role": "assistant", "text": "Alles erledigt."}]})
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True)
+    entry = jarvis_tasks.start_task(s, "Kurze Sache.", engine="t3")
+    done = jarvis_tasks.task_status(s, entry["id"])
+    assert done["result"] == "Alles erledigt." and "hinweis" not in done
+
+
+def test_auftrag_bittet_thread_um_kompakte_antwort(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_run_t3(settings, args, stdin="", timeout=45):
+        if args[0] == "start":
+            seen["stdin"] = stdin
+            return fake_run_t3_start()
+        return None
+
+    monkeypatch.setattr(jarvis_t3, "run_t3", fake_run_t3)
+    s = Settings(data_dir=tmp_path, jarvis_enabled=True)
+    jarvis_tasks.start_task(s, "Welche Aufgaben sind offen?", engine="t3")
+    assert seen["stdin"].startswith("Welche Aufgaben sind offen?")
+    assert "keine Tabellen" in seen["stdin"] and seen["stdin"].endswith("Wichtigste zuerst.")
