@@ -137,9 +137,9 @@ def finish_call_hook(settings, name: str, record: dict[str, object]) -> None:
     data/jarvis/review-pending.json, ein Review-Lauf (POST /api/jarvis/review) wertet sie
     gesammelt aus. Webhook optional über KOPROTOKOLL_JARVIS_CALL_WEBHOOK (fire-and-forget).
     """
-    from . import jarvis_tasks
+    from . import jarvis_review
     record = dict(record)
-    jarvis_tasks.add_pending_review(settings, name, record)
+    jarvis_review.add_pending_review(settings, name, record)
     url = os.environ.get("KOPROTOKOLL_JARVIS_CALL_WEBHOOK", "").strip()
     if not url:
         return

@@ -33,7 +33,7 @@ curl -H "Authorization: Bearer $KEY" -o aufnahme.wav "http://localhost:8000/api/
 | Bots | `POST/GET /api/bots`, `GET/DELETE /api/bots/{id}` |
 | Webhooks | `GET/POST /api/webhooks`, `DELETE /api/webhooks/{id}`, `POST /api/webhooks/{id}/test` |
 | Transkription (OpenAI-kompatibel) | `POST /v1/audio/transcriptions` |
-| Assistent-Hook („Jarvis“) | `GET /api/jarvis`, `GET /api/jarvis/latest`, `POST /api/jarvis/run/{id}`, `GET /api/jarvis/audio/latest`, `GET /api/jarvis/audio/{id}`, `GET /api/jarvis/stream/{id}` (SSE), `GET/POST /api/jarvis/call`, `GET /api/jarvis/config`, `POST /api/jarvis/settings`, `GET /api/jarvis/calls`, `GET /api/jarvis/calls/{name}` (Browser-Anruf), `POST /api/jarvis/task`, `GET /api/jarvis/tasks`, `GET /api/jarvis/task/{id}` (externe Voice-Agenten, siehe [jarvis-voice-agent.md](jarvis-voice-agent.md)) |
+| Assistent-Hook („Jarvis“) | `GET /api/jarvis`, `GET /api/jarvis/latest`, `POST /api/jarvis/run/{id}`, `GET /api/jarvis/audio/latest`, `GET /api/jarvis/audio/{id}`, `GET /api/jarvis/stream/{id}` (SSE), `GET/POST /api/jarvis/call`, `GET /api/jarvis/config`, `POST /api/jarvis/settings`, `GET /api/jarvis/calls`, `GET /api/jarvis/calls/{name}` (Browser-Anruf), `GET/POST /api/jarvis/review` (Auto-Feedback nach Anrufen; Arbeitsaufträge externer Agenten liegen seit 03.12. im Dienst jarvis-bruecke, siehe [jarvis-voice-agent.md](jarvis-voice-agent.md)) |
 | Schlüssel | `GET/POST /api/keys`, `DELETE /api/keys/{id}`, `GET /api/tokens` (Schlüssel prüfen) |
 | Google | `GET/DELETE /api/integrations/google`, `PUT …/client`, `GET …/connect`, `PATCH …/settings`, `POST …/sync` |
 | Kalender-Quellen | `GET/POST /api/calendars`, `GET /api/calendars/presets`, `PATCH/DELETE /api/calendars/{id}`, `GET/POST /api/calendars/{id}/test`, `POST /api/calendars/sync` |
@@ -587,17 +587,10 @@ ob der Wissensabruf Text beigesteuert hat. Ein endgültig leerer Antwortstrom er
 `GET /api/jarvis/config`. Das Startverzeichnis setzt `POST /api/jarvis/settings`
 mit `{"workdir": "/pfad/zum/repo"}`.
 
-**Externe Voice-Agenten (Tool-Call).** Ein gehosteter Voice-Agent (z. B. Mistral Studio Voice
-Agent) kann Aufträge auf diesen Mac delegieren — Setup und Tool-Schema in
-[jarvis-voice-agent.md](jarvis-voice-agent.md). `POST /api/jarvis/task` mit
-`{"task": "…", "engine": "t3"|"vibe", "project": "optional"}` startet sofort einen T3-Thread
-(Engine `t3`) oder einen headless Vibe-CLI-Lauf (Engine `vibe`, `KOPROTOKOLL_JARVIS_VIBE_BIN`)
-und antwortet mit `{"id", "engine", "status", "link", …}`. `GET /api/jarvis/task/{id}` liefert
-Aktualisierung und Ergebnis (`status` wechselt zu `completed`/`failed`/`cancelled`/`error`,
-`result` enthält den letzten Abschlusstext), `GET /api/jarvis/tasks` die letzten 50 Aufträge.
-Zustand: `data/jarvis/voice-tasks.json`, Vibe-Runs unter `data/jarvis/vibe-runs/<id>/`.
-Alle drei Endpunkte brauchen wie der Rest von `/api/…` einen API-Schlüssel, sobald die Anfrage
-nicht lokal ist.
+**Externe Voice-Agenten.** Die Weitergabe von Arbeitsaufträgen an T3-Threads und Vibe-Läufe
+(`POST /api/jarvis/task` usw.) ist am 03.12.2026 in den eigenen Dienst „jarvis-bruecke“ umgezogen;
+siehe [jarvis-voice-agent.md](jarvis-voice-agent.md). In Koprotokoll bleiben die Anruf-Endpunkte
+und `GET`/`POST /api/jarvis/review`.
 
 **Stimme:** Ist `KOPROTOKOLL_JARVIS_REF_AUDIO` gesetzt, wird diese Datei per Voice-Cloning
 (Voxtral, Modell `KOPROTOKOLL_JARVIS_TTS_MODEL`) als Stimme verwendet — die Stimme ist also

@@ -82,13 +82,6 @@ class JarvisSettingsIn(BaseModel):
     workdir: str = ""  # Startverzeichnis des Antwort-Harness; leer = nicht gesetzt
 
 
-class JarvisTaskIn(BaseModel):
-    # „auftrag" als Alias, weil Voice-Agenten das Feld gern so nennen (422 vermeiden)
-    task: str = Field(min_length=1, max_length=2000, validation_alias=AliasChoices("task", "auftrag"))
-    engine: Literal["t3", "vibe"] = "t3"  # vibe = headless Mistral Vibe CLI auf dem Mac
-    project: str = Field("", max_length=500)  # optional: abweichendes Arbeitsverzeichnis
-
-
 class TranscriptVersionIn(BaseModel):
     version: Literal["original", "corrected"]
 
@@ -843,32 +836,11 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             raise HTTPException(404, "Nicht gefunden.")
         return json.loads(path.read_text())
 
-    @api.post("/api/jarvis/task", tags=["jarvis"])
-    def jarvis_task_start(body: JarvisTaskIn):
-        """Arbeitsauftrag für einen externen Voice-Agenten (Tool-Call) annehmen.
-
-        Startet sofort einen T3-Thread oder einen headless Vibe-Lauf und antwortet mit der
-        Auftrags-ID; das Ergebnis holt der Agent später über GET /api/jarvis/task/{id} ab.
-        """
-        from . import jarvis_tasks
-        try:
-            entry = jarvis_tasks.start_task(s, body.task.strip(), engine=body.engine,
-                                            project=body.project.strip())
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-        return jarvis_tasks.public(entry)
-
-    @api.get("/api/jarvis/tasks", tags=["jarvis"])
-    def jarvis_tasks_list():
-        """Letzte Voice-Agent-Aufträge (neueste zuerst, max. 50)."""
-        from . import jarvis_tasks
-        return {"tasks": [jarvis_tasks.public(e) for e in jarvis_tasks.load_tasks(s)[:50]]}
-
     @api.get("/api/jarvis/review", tags=["jarvis"])
     def jarvis_review_pending():
         """Anrufe, die noch kein Review gesehen haben (Auto-Feedback, siehe review-pending.json)."""
-        from . import jarvis_tasks
-        pending = jarvis_tasks.load_pending_review(s)
+        from . import jarvis_review
+        pending = jarvis_review.load_pending_review(s)
         return {"count": len(pending), "pending": pending}
 
     @api.post("/api/jarvis/review", tags=["jarvis"])
@@ -877,8 +849,8 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         Anrufe aus data/jarvis/calls/ auswertet: wiederkehrende Probleme finden, Verbesserungen
         für den Voice-Agenten (STT-Bias, Instructions, Tools) vorschlagen und im Kompass
         (ideen/jarvis-wake-word-pipeline.md) eintragen. Leert danach die Pending-Liste."""
-        from . import jarvis_tasks
-        pending = jarvis_tasks.load_pending_review(s)
+        from . import jarvis_review
+        pending = jarvis_review.load_pending_review(s)
         if not pending:
             raise HTTPException(404, "Keine pending Anrufe vorhanden.")
         names = ", ".join(e["name"] for e in pending)
@@ -886,33 +858,16 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             "Review der Jarvis-Sprachanrufe (Auto-Feedback-Schleife). Lies die Mitschnitte "
             f"data/jarvis/calls/{names} (JSON mit question/answer/outcome) im Koprotokoll-Repo. "
             "Finde wiederkehrende Probleme und Verbesserungen für den Voice-Agenten „Jarvis (lokal)“ "
-            "bei Mistral (STT context_bias, Instructions, MCP-Tools in koprotokoll/mcp_server.py). "
+            "bei Mistral (STT context_bias, Instructions, MCP-Tools im Repo jarvis-bruecke). "
             "Trage konkrete, begründete Vorschläge in ~/Documents/Dev/kompass/ideen/"
             "jarvis-wake-word-pipeline.md ein (neuer datierter Abschnitt). Ändere nichts an der "
             "Agent-Konfig oder am Code selbst — nur Analyse und Vorschläge im Kompass."
         )
-        entry = jarvis_tasks.start_task(s, task, engine="t3", project="kompass")
-        jarvis_tasks.clear_pending_review(s)
-        return jarvis_tasks.public(entry)
-
-    @api.get("/api/jarvis/task/{task_id}", tags=["jarvis"])
-    def jarvis_task_read(task_id: str):
-        """Stand/Ergebnis eines Voice-Agent-Auftrags (aktualisiert den Zustand nebenbei).
-        task_id „latest" liefert den neuesten Auftrag — praktisch für Agenten, die die ID
-        aus einem earlier Tool-Call verloren haben."""
-        from . import jarvis_tasks
-        if task_id == "latest":
-            entries = jarvis_tasks.load_tasks(s)
-            if not entries:
-                raise HTTPException(404, "Noch kein Auftrag vorhanden.")
-            entry = jarvis_tasks.task_status(s, entries[0]["id"])
-            return jarvis_tasks.public(entry) if entry else jarvis_tasks.public(entries[0])
-        if not re.fullmatch(r"[0-9a-f]{32}", task_id):
-            raise HTTPException(400, "Ungültige Auftrags-ID.")
-        entry = jarvis_tasks.task_status(s, task_id)
-        if entry is None:
-            raise HTTPException(404, "Auftrag nicht gefunden.")
-        return jarvis_tasks.public(entry)
+        # Der Review-Thread läuft über die Anruf-Delegation (Zustand in t3-threads.json).
+        from . import jarvis_t3
+        started = jarvis_t3.delegate(s, [task])
+        jarvis_review.clear_pending_review(s)
+        return started[0] if started else {}
 
     @api.get("/api/jarvis", tags=["jarvis"])
     def jarvis_jobs():

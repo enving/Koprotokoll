@@ -1,19 +1,22 @@
 # Externer Voice-Agent (Mistral Studio) an Koprotokoll auf dem Mac
 
+**Stand 03.12.2026 — Jarvis-Aufträge sind umgezogen.** Die Weitergabe von Arbeitsaufträgen an
+T3-Threads und Vibe-Läufe liegt seit dem 03.12. im eigenen Dienst
+[jarvis-bruecke](../../jarvis-bruecke/README.md) (eigenes Repo unter `werkzeuge/`, eigener
+MCP-Endpunkt `https://jarvis-bruecke.holladiewaldfee.party/mcp/`, eigenes Token). Koprotokoll
+behält: den Browser-Anruf mit Spracherkennung und Stimme (`anruf.html`, `jarvis_call.py`), Fragen
+zu einem Meeting (`jarvis.py`) und den MCP-Server mit den Meeting-Werkzeugen unter `/mcp/`.
+
 Zielbild: Ein fertiger Voice-Agent bei Mistral (Studio Voice Agents / Voxtral 3 — STT, TTS,
-VAD, Barge-in, Telephony) ist das Sprach-Frontend. Die eigentliche Arbeit bleibt lokal auf dem
-Mac: Der Agent ruft per Tool-Call einen schlüsselgeschützten Endpoint in Koprotokoll, der den
-Auftrag als T3-Thread oder headless Vibe-CLI-Lauf startet. Das Ergebnis holt der Agent später
-per Status-Abruf ab.
+VAD, Barge-in, Telephony) ist das Sprach-Frontend. Meeting-Fragen beantwortet er über Koprotokoll;
+Arbeit auf dem Mac delegiert er über die Jarvis-Brücke und holt das Ergebnis per Status-Abruf.
 
 ```
 Mistral Voice Agent (Cloud: Voxtral STT/TTS, VAD, Telefonie)
-        │  Tool-Call: POST https://<public-url>/api/jarvis/task   (Authorization: Bearer kp_…)
+        │  MCP-Connector → https://jarvis.holladiewaldfee.party/mcp/      (Meetings, Bearer kp_…)
+        │  MCP-Connector → https://jarvis-bruecke.holladiewaldfee.party/mcp/  (Aufträge, Bearer jb_…)
         ▼
-Koprotokoll auf dem Mac  ──►  T3-Thread  oder  vibe -p … (headless, --auto-approve)
-        │                        Zustand: data/jarvis/voice-tasks.json, vibe-runs/<id>/
-        ▼  GET /api/jarvis/task/{id}
-Ergebnis (status + result) zurück an den Voice-Agenten
+Mac: Koprotokoll (Port 8000)  ·  Jarvis-Brücke (Port 8010) ──►  T3-Thread oder vibe -p …
 ```
 
 ## Voraussetzungen
@@ -27,63 +30,27 @@ Ergebnis (status + result) zurück an den Voice-Agenten
   Pfad-Scope — ein geleakter Key hat vollen API-Zugriff. Nicht weitergeben, nur im Voice-Agent
   hinterlegen, bei Missbrauch löschen (`DELETE /api/keys/{id}`).
 
-## Tool-Schema für den Voice-Agent: MCP-Connector (empfohlen, aufgebaut 30.11.)
+## MCP-Connector für die Meeting-Werkzeuge
 
-Der Voice-Agent bekommt die Aufträge nicht als HTTP-Webhook, sondern als **MCP-Connector**:
-Koprotokoll serviert den MCP-Server (streamable HTTP) selbst auf `/mcp/` der Haupt-App —
-gleiche Auth wie `/api/…` (Bearer `kp_…`; lokal/tailnet ohne Key). Der Tunnel muss auf den
-Port der Haupt-App (8000) zeigen.
+Koprotokoll serviert seinen MCP-Server (streamable HTTP) auf `/mcp/` der Haupt-App — gleiche Auth
+wie `/api/…` (Bearer `kp_…`; lokal/Tailnet ohne Key). Der Tunnel muss auf Port 8000 zeigen.
 
 ```bash
-# Connector registrieren (Mistral API, MISTRAL_API_KEY):
 curl -X POST https://api.mistral.ai/v1/connectors \
   -H "Authorization: Bearer $MISTRAL_API_KEY" -H 'Content-Type: application/json' \
-  -d '{"name":"jarvis-mac","description":"Tristans Mac: Koprotokoll-MCP (Meetings + Jarvis-Aufträge als T3/Vibe-Tasks)",
+  -d '{"name":"koprotokoll-mac","description":"Meetings auf dem Mac (Koprotokoll)",
        "server":"https://<public-url>/mcp/","visibility":"private",
        "auth_methods":[{"method_type":"bearer"}]}'
 # Bearer-Credentials hinterlegen (einmalig, Token liegt nur bei Mistral):
 #   SDK: client.beta.connectors.create_credentials(connector_id_or_name=<id>, consumer_scope="user",
-#         name="jarvis-voice-agent", is_default=True, credentials={"bearer_token": "kp_…"})
-# Tools prüfen: client.beta.connectors.list_tools(connector_id_or_name=<id>, refresh=True)
-#   -> list_meetings, search_meetings, get_summary, get_transcript, ask_meeting, send_bot,
-#      jarvis_auftrag, jarvis_auftrag_status
+#         name="koprotokoll", is_default=True, credentials={"bearer_token": "kp_…"})
+# Tools: list_meetings, search_meetings, get_summary, get_transcript, ask_meeting, send_bot
 ```
 
-Die beiden Jarvis-Tools (in `koprotokoll/mcp_server.py`):
-
-| Tool | Macht |
-|---|---|
-| `jarvis_auftrag(task, engine="t3"\|"vibe", project="")` | POST `/api/jarvis/task` → sofort `{"id", "status": "running", …}` plus `hinweis`: ID nicht vorlesen, sofort Status abrufen. `project` als Name („kompass“) oder Pfad, bei leer wird der Projektname aus dem Auftragstext erraten |
-| `jarvis_auftrag_status(task_id, warten=20)` | GET `/api/jarvis/task/{id}` → `status` + `result` (+ `thread_id`); läuft der Auftrag noch, wartet das Tool bis zu `warten` Sekunden — kurze Aufträge kommen mit einem Aufruf zurück |
-| `jarvis_threads(nur_offene_fragen=True)` | T3-Threads auf dem Mac; Default nur laufende mit offenen Nutzerfragen (`pendingRequestCount > 0`) — dort wartet ein Agent auf Antwort |
-| `jarvis_thread_antwort(thread_id, antwort)` | Headless `t3 thread send --json`; Antwort geht als nächster Turn ein. Offene Nutzerfrage (`pendingRequestCount > 0` in der Antwort) wird dadurch NICHT zugestellt — die muss im T3-UI-Eingabefeld beantwortet werden |
-| `jarvis_thread_lesen(thread_id, max_chars=6000)` | Letzte Antwort eines T3-Threads (`t3 thread show --json`): `title`, `status`, `pendingRequestCount`, `antwort`, `gekuerzt` — nach `jarvis_thread_antwort` oder bei gekürztem Auftragsergebnis |
-
-**Antworten für Sprach-Agenten (03.12., nach den ersten Tests mit der Mistral-Vibe-App):** Der
-Agent las die 32-stellige Auftrags-ID vor, fragte nach, ob er den Status prüfen solle, und bei einer
-Tabelle mit 13 Aufgaben war das Ergebnis nach 1500 Zeichen abgeschnitten (drei Nachfragen, zweiter
-Thread). Deshalb: Ergebnisgrenze 6000 Zeichen mit Kürzungshinweis (`RESULT_MAX` in `jarvis_tasks.py`),
-der T3-Thread bekommt den Auftrag mit der Aufforderung zu kompakter Antwort ohne Tabellen
-(`ANTWORT_HINWEIS`), `jarvis_auftrag` liefert den Hinweis „ID nicht vorlesen, sofort Status abrufen“,
-und `jarvis_auftrag_status` wartet bis zu 20 s auf das Ergebnis. Antworten aus bestehenden Threads
-liest `jarvis_thread_lesen` — vorher behalf sich der Agent damit, den Thread eine Datei auf den
-Schreibtisch schreiben zu lassen. Bilder aus Vibe nur als lokalen Dateipfad übergeben: die URL eines
-erzeugten Bildes ist nicht öffentlich erreichbar (Azure „PublicAccessNotPermitted“).
-
-Projektauswahl (30.11., Tristan: „immer im selben Projekt gelandet“): `start_task` löst
-`project` über `jarvis_t3.resolve_project` auf — expliziter Name/Pfad gewinnt, sonst
-Worttreffer eines bekannten Projektnamens (Verzeichnisse unter `~/Documents/Dev`,
-`werkzeuge`, `Repositories`; konfigurierbar via `KOPROTOKOLL_JARVIS_PROJECT_ROOTS`)
-im Auftragstext, sonst das konfigurierte Default. „kompass-code“ matcht nicht „kompass“.
-
-Thread-Tools und offene Fragen: `jarvis_threads` zeigt Threads mit `pendingRequestCount > 0`.
-Per Sprache kann der Voice-Agent eine solche Frage nicht im T3-UI beantworten —
-`jarvis_thread_antwort` reicht die Antwort nur als nächsten Turn ein (Blockade bleibt bestehen,
-siehe Screenshot „User Input needed“). Deshalb meldet das Tool jetzt `status`/`pendingRequestCount`/
-`hinweis` zurück, und der Agent (v3, ab 01.12. v6) weist Tristan an, die Frage im T3-UI zu
-beantworten. Verifiziert live 30.11.: `call_tool jarvis_threads` über den Mistral-Connector
-lieferte die Threads. Agent „Jarvis (lokal)“ ist auf v5 (Projekt-Parameter, T3-UI-Hinweis,
-Schreibweisen Enving/Hannes, STT-Auto + context_bias).
+Die Jarvis-Werkzeuge (`jarvis_auftrag`, `jarvis_auftrag_status`, `jarvis_threads`,
+`jarvis_thread_antwort`, `jarvis_thread_lesen`), die Projektwahl aus dem Auftragstext und die Regeln
+für Sprach-Agenten (ID nicht vorlesen, kompakte Antworten, Ergebnisgrenze 6000 Zeichen) stehen seit
+dem 03.12. im Repo jarvis-bruecke — dort als Werkzeuge `jarvis_*` mit Token `jb_…`.
 
 **Voice-Agent anlegen** (Studio oder `client.audio.agents.create`):
 
@@ -104,9 +71,9 @@ Aufgebaut am 30.11.2026: Connector `jarvis_mac_e14d` (id `01a22d8b-…`), Agent 
 (id `01a22d8e-…`, v1, tts = Stimme „Tristan-neu“). Smoke-Test: `call_tool jarvis_auftrag` →
 T3-Thread auf dem Mac → `completed`, result „ok“.
 
-**Alternativ ohne MCP:** Nur-REST über `POST /api/jarvis/task` (Webhook-Tool mit
-`Authorization: Bearer kp_…`) — siehe API-Abschnitt unten. MCP ist vorzuziehen, weil der Agent
-Status-Abfragen und Folge-Tools sauber über ein Protokoll bekommt.
+**Aufträge ohne MCP:** Die Jarvis-Brücke stellt dieselben Funktionen zusätzlich als
+REST bereit (`POST /api/jarvis/task` auf Port 8010, Bearer `jb_…`); MCP ist vorzuziehen,
+weil der Agent Status-Abfragen und Folge-Werkzeuge sauber über ein Protokoll bekommt.
 
 Caveat Tunnel: Quick Tunnels (`trycloudflare.com`) sind vergänglich (neue URL je Neustart, die
 alte URL stirbt mit dem Prozess — 01.12. passiert genau das) und ignorieren MCP's
@@ -128,8 +95,9 @@ curl "https://api.mistral.ai/v1/connectors/<cid>/tools?refresh=true" -H "Authori
 Aktueller Stand 01.12.: Tunnel `https://processor-normal-mighty-eight.trycloudflare.com`, alle
 10 Tools antworten darüber. **Abgelöst am 03.12.:** fester Hostname
 `https://jarvis.holladiewaldfee.party/mcp/` (Public Hostname am benannten Tunnel `ki-stack`,
-Ziel `http://127.0.0.1:8000`, in Cloudflare angelegt); der Quick Tunnel läuft nicht mehr. Der
-Connector in der Mistral-Vibe-App zeigt auf diese Adresse, 11 Tools antworten darüber. Agent „Jarvis (lokal)“ ist auf **v6**: `stt.language=null` (auto) +
+Ziel `http://127.0.0.1:8000`, in Cloudflare angelegt); der Quick Tunnel läuft nicht mehr. Diese
+Adresse führt auf Koprotokoll und liefert die sechs Meeting-Werkzeuge; die Jarvis-Werkzeuge
+liegen unter `https://jarvis-bruecke.holladiewaldfee.party/mcp/`. Agent „Jarvis (lokal)“ ist auf **v6**: `stt.language=null` (auto) +
 `stt.context_bias` nur mit deutschen Eigen-/Fachwörtern (Jarvis, Kompass, Koprotokoll, Enving,
 Hannes, T3, Thread, Aufgabe, Auftrag, …). **Vorsicht:** Sprachwörter (English/German/Dutch) im
 Bias führen zu exactly dem Gegenteil — v5 transkribierte „Starte einen T3-Thread…" teilweise
@@ -171,25 +139,13 @@ kicken → danach `user/activate` + `tools?refresh=true` prüfen.
 > den Start mit der Auftrags-ID. Frage nicht ständig nach; hole das Ergebnis mit
 > jarvis_auftrag_status ab, sobald es da ist, und fasse es in einem Satz zusammen.
 
-## Engines
+## Engines und API
 
-| Engine | Was passiert | Config |
-|---|---|---|
-| `t3` (Default) | `t3 thread start --json <projekt> -` pro Auftrag, eigener Zustand in `data/jarvis/voice-tasks.json`; Projekt per Name/Pfad oder Textrate (s. oben) | `KOPROTOKOLL_JARVIS_T3_BIN` (default `t3`, z. B. `~/.t3/bin/t3`), Projekt: `project` im Body, `KOPROTOKOLL_JARVIS_PROJECT_ROOTS`, sonst `KOPROTOKOLL_JARVIS_T3_PROJECT`/`KOPROTOKOLL_JARVIS_WORKDIR` |
-| `vibe` | `vibe -p <task> --output json --output-dir data/jarvis/vibe-runs/<id> --workdir <projekt> --auto-approve --max-turns 40` | `KOPROTOKOLL_JARVIS_VIBE_BIN` (default `vibe`) |
-
-`--auto-approve` ist nötig, weil niemand am Terminal sitzt; der Auftrag kommt über den
-schlüsselgeschützten Endpoint. Ergebnis des Vibe-Laufs: `export.json` im Run-Verzeichnis.
-
-## API
-
-- `POST /api/jarvis/task` — Body `{"task", "engine", "project"?}` → `{"id", "engine", "status",
-  "title", "link", …}` (sofort, 32-stellige hex-ID)
-- `GET /api/jarvis/task/{id}` — aktueller Stand, inkl. `result` nach Abschluss
-- `GET /api/jarvis/tasks` — letzte 50 Aufträge
-
-Details und Felder: [api.md](api.md) (Abschnitt „Anruf im Browser“ / „Externe Voice-Agenten“). Alle Endpunkte liegen auf dem
-`api`-Router und verlangen von nicht-lokalen Clients einen gültigen API-Schlüssel.
+Die Engines `t3` und `vibe`, die Endpunkte `POST /api/jarvis/task`, `GET /api/jarvis/task/{id}`,
+`GET /api/jarvis/tasks` und der Zustand `data/jarvis/voice-tasks.json` gehören seit dem 03.12. zum
+Dienst jarvis-bruecke. In Koprotokoll bleiben die Anruf-Endpunkte ([api.md](api.md), Abschnitt
+„Anruf im Browser“) und `GET`/`POST /api/jarvis/review`; der Review-Thread läuft über die
+Anruf-Delegation (`jarvis_t3.delegate`).
 
 ## Ausprobieren
 

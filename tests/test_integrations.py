@@ -1625,3 +1625,27 @@ def test_jarvis_stream_sse_deaktiviert(tmp_path):
     r = c.get("/api/jarvis/stream/5")
     assert r.status_code == 400
     assert "deaktiviert" in r.json()["detail"]
+
+
+def test_ensure_stable_api_key_keychain(tmp_path, monkeypatch):
+    # Stabiler Key im macOS-Schluesselbund überlebt Restart und DB-Verlust (01.12.).
+    from koprotokoll import auth
+    from koprotokoll.db import Database
+
+    key = "kp_test123"
+    monkeypatch.setattr(auth, "keychain_key", lambda: key)
+    writes = []
+    monkeypatch.setattr(auth, "_write_keychain", writes.append)
+    db = Database(tmp_path / "t.sqlite3")
+    auth.ensure_stable_api_key(db)  # Key aus Keychain → in DB, kein Schreiben
+    assert db.find_api_key(auth.hash_key(key)) and not writes
+    auth.ensure_stable_api_key(db)  # zweiter Lauf: nicht doppelt anlegen
+    assert len(db.list_api_keys()) == 1
+
+    # Keychain leer → neuen Key erzeugen UND in Keychain schreiben
+    monkeypatch.setattr(auth, "keychain_key", lambda: None)
+    db2 = Database(tmp_path / "t2.sqlite3")
+    auth.ensure_stable_api_key(db2)
+    keys = db2.list_api_keys()
+    assert len(keys) == 1 and keys[0]["name"] == auth.KEYCHAIN_NAME
+    assert writes and writes[0].startswith("kp_")
