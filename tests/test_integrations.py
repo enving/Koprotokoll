@@ -174,16 +174,84 @@ def test_remote_requests_need_api_key(client):
     assert client.get(f"/api/meetings?key={key}", headers=REMOTE).status_code == 200
     assert client.get("/api/meetings", headers={**REMOTE, "Authorization": "Bearer kp_falsch"}).status_code == 401
     listed = client.get("/api/keys").json()
-    assert listed[0]["name"] == "n8n" and "key" not in listed[0] and listed[0]["last_used"]
-    client.delete(f"/api/keys/{listed[0]['id']}")
+    entry = next(k for k in listed if k["name"] == "n8n")  # Keychain-Key steht zuerst (conftest)
+    assert "key" not in entry and entry["last_used"]
+    client.delete(f"/api/keys/{entry['id']}")
     assert client.get("/api/meetings", headers={**REMOTE, "Authorization": f"Bearer {key}"}).status_code == 401
     # OpenAPI-Doku und Weboberfläche bleiben erreichbar
     assert client.get("/openapi.json", headers=REMOTE).status_code == 200
 
 
+def test_remote_requests_accept_api_key_cookie(client):
+    # 01.12.: iPhone-Safari speichert den Key als First-Party-Cookie (10 Jahre) —
+    # localStorage wird nach 7 Tagen geleert, Cookies nicht.
+    key = client.post("/api/keys", json={"name": "iPhone"}).json()["key"]
+    ok = client.get("/api/meetings", headers={**REMOTE, "Cookie": f"koprotokoll_api_key={key}"})
+    assert ok.status_code == 200
+    bad = client.get("/api/meetings", headers={**REMOTE, "Cookie": "koprotokoll_api_key=kp_falsch"})
+    assert bad.status_code == 401
+    listed = client.get("/api/keys").json()
+    entry = next(k for k in listed if k["name"] == "iPhone")
+    client.delete(f"/api/keys/{entry['id']}")
+
+
+def test_login_sets_long_lived_cookie_only_from_tailnet(client):
+    # 01.12.: /login setzt den stabilen Key als 10-Jahres-Cookie — ein Lesezeichen
+    # genügt auf Mac und iPhone (iCloud-Sync), Key-Eingabe entfällt.
+    from koprotokoll import auth
+    tailnet = {"X-Forwarded-For": "100.94.78.9"}
+    r = client.get("/login", headers=tailnet, follow_redirects=False)
+    assert r.status_code == 303
+    cookie = r.headers["set-cookie"]
+    assert "koprotokoll_api_key=kp_" in cookie and "Max-Age=315360000" in cookie
+    key = auth.keychain_key()
+    assert key and f"koprotokoll_api_key={key}" in cookie
+    # extern ohne Tailnet-IP: 403, kein Cookie
+    r = client.get("/login", headers=REMOTE, follow_redirects=False)
+    assert r.status_code == 403 and "set-cookie" not in r.headers
+    # mit gesetztem Cookie ist der API-Zugriff von extern schlüssel- äquivalent
+    ok = client.get("/api/meetings", headers={**REMOTE, "Cookie": f"koprotokoll_api_key={key}"})
+    assert ok.status_code == 200
+
+
 def test_require_key_also_locally(client, monkeypatch):
     monkeypatch.setenv("KOPROTOKOLL_REQUIRE_KEY", "1")
     assert client.get("/api/meetings").status_code == 401
+
+
+def test_tailnet_clients_are_trusted_like_loopback(client, monkeypatch):
+    # 30.11.: Tristan vertraut dem Tailnet-Weg — Geräte im Tailscale-CGNAT (100.64.0.0/10)
+    # brauchen keinen API-Schlüssel, genau wie Loopback. Proxy-Header machen auch im
+    # Tailnet unvertraut; KOPROTOKOLL_REQUIRE_KEY=1 gilt weiterhin überall.
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    from koprotokoll import auth
+
+    monkeypatch.delenv("KOPROTOKOLL_REQUIRE_KEY", raising=False)
+
+    def req(host, headers=None):
+        raw = [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]
+        scope = {"type": "http", "method": "GET", "path": "/api/meetings", "headers": raw,
+                 "query_string": b"", "client": (host, 50000), "server": ("testserver", 80),
+                 "scheme": "http", "app": client.app}
+        return Request(scope)
+
+    for host in ("100.84.208.8", "100.94.78.9", "100.127.255.254"):
+        auth.require_auth(req(host))  # 200 ohne Schlüssel
+    # tailscale serve setzt X-Forwarded-For auf die echte Tailnet-IP: weiter schlüsselfrei
+    auth.require_auth(req("100.94.78.9", {"X-Forwarded-For": "100.94.78.9"}))
+    # fremde Adresse im Proxy-Header: Spoof-Schutz greift, auch mit Tailnet-client.host
+    with pytest.raises(HTTPException) as exc:
+        auth.require_auth(req("100.94.78.9", {"X-Forwarded-For": "203.0.113.7"}))
+    assert exc.value.status_code == 401
+    with pytest.raises(HTTPException) as exc:
+        auth.require_auth(req("203.0.113.7"))  # außerhalb des Tailnets weiterhin Schlüsselpflicht
+    assert exc.value.status_code == 401
+    monkeypatch.setenv("KOPROTOKOLL_REQUIRE_KEY", "1")
+    with pytest.raises(HTTPException) as exc:
+        auth.require_auth(req("100.94.78.9"))
+    assert exc.value.status_code == 401
 
 
 # --------------------------------------------------------------------------- OpenAI-kompatible Transkription
@@ -275,6 +343,9 @@ def test_transcription_save_meeting_keeps_audio_and_transcript_title(client, tmp
     assert list((tmp_path / "media").glob(f"{mid}.*")), "Audio liegt nicht in data/media"
     assert detail["audio"]["bytes"] > 0
     assert list((tmp_path / "tmp").iterdir()) == []
+    # Upload bekommt lokale Heuristik-Zusammenfassung (Übersicht nicht leer)
+    assert detail["summary"] and detail["summary"]["engine"] == "heuristik"
+    assert detail["summary"]["overview"]
     # ohne save_meeting bleibt alles flüchtig
     r2 = _transcribe(client, tmp_path)
     assert "x-koprotokoll-meeting" not in r2.headers
@@ -1554,3 +1625,27 @@ def test_jarvis_stream_sse_deaktiviert(tmp_path):
     r = c.get("/api/jarvis/stream/5")
     assert r.status_code == 400
     assert "deaktiviert" in r.json()["detail"]
+
+
+def test_ensure_stable_api_key_keychain(tmp_path, monkeypatch):
+    # Stabiler Key im macOS-Schluesselbund überlebt Restart und DB-Verlust (01.12.).
+    from koprotokoll import auth
+    from koprotokoll.db import Database
+
+    key = "kp_test123"
+    monkeypatch.setattr(auth, "keychain_key", lambda: key)
+    writes = []
+    monkeypatch.setattr(auth, "_write_keychain", writes.append)
+    db = Database(tmp_path / "t.sqlite3")
+    auth.ensure_stable_api_key(db)  # Key aus Keychain → in DB, kein Schreiben
+    assert db.find_api_key(auth.hash_key(key)) and not writes
+    auth.ensure_stable_api_key(db)  # zweiter Lauf: nicht doppelt anlegen
+    assert len(db.list_api_keys()) == 1
+
+    # Keychain leer → neuen Key erzeugen UND in Keychain schreiben
+    monkeypatch.setattr(auth, "keychain_key", lambda: None)
+    db2 = Database(tmp_path / "t2.sqlite3")
+    auth.ensure_stable_api_key(db2)
+    keys = db2.list_api_keys()
+    assert len(keys) == 1 and keys[0]["name"] == auth.KEYCHAIN_NAME
+    assert writes and writes[0].startswith("kp_")

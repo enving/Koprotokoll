@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import io
+import json
 import logging
 import os
 import re
@@ -22,7 +24,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
-from pydantic import BaseModel
+from pydantic import AliasChoices, BaseModel, Field, ValidationError
 
 from . import auth
 from . import cli_llm
@@ -31,10 +33,11 @@ from .bot.platforms import SUPPORTED, detect_platform, find_meeting_url, link_hi
 from .caldav_source import CalDavCalendarSource, CalDavError, normalize_server_url
 from .calendar_source import CalendarEvent
 from .capture import HardwareRecorder
-from .config import CALDAV_PRESETS, Settings
+from .config import CALDAV_PRESETS, Settings, external_llm
 from .db import Database
 from .labels import LabelSet, LabelSetError, resolve_label_set
-from .classify import Classifier, KeywordClassifier, classify_meeting
+from .classify import (Classifier, KeywordClassifier, LocalModelClassifier, build_handoff,
+                      classify_meeting)
 from .drafts import draft_targets, open_draft, recap_eml
 from .events import EVENTS, EventBus
 from .export import export
@@ -73,6 +76,10 @@ class CorrectionIn(BaseModel):
     enabled: bool = False
     model: str = ""
     vocabulary: list[str] = []
+
+
+class JarvisSettingsIn(BaseModel):
+    workdir: str = ""  # Startverzeichnis des Antwort-Harness; leer = nicht gesetzt
 
 
 class TranscriptVersionIn(BaseModel):
@@ -247,6 +254,7 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
     s = settings or Settings()
     s.ensure_dirs()
     db = Database(s.db_path)
+    auth.ensure_stable_api_key(db)  # iPhone/Tunnel-Key persistent im Schlüsselbund (01.12.)
     custom_transcriber = transcriber is not None
     default_mode = language_mode(None, s.asr_language)
     if transcriber is None:
@@ -272,7 +280,9 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
     if llm is None:
         llm = LLM(s)
     if classifier is None:
-        classifier = KeywordClassifier()
+        # Lokales ONNX-Modell (Issue #61), wenn unter <data_dir>/models/classifier vorhanden,
+        # sonst Keyword-Heuristik.
+        classifier = LocalModelClassifier.default(s.data_dir) or KeywordClassifier()
     events = EventBus(db)
     pipeline = Pipeline(db, s.media_dir, transcriber, diarizer, llm, events,
                         select_transcriber=None if custom_transcriber else select_transcriber,
@@ -327,13 +337,39 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         if m["status"] not in ("done", "error"):
             pipeline.submit(m["id"])
 
+    # MCP über streamable HTTP auf /mcp/ — für externe Agenten (z. B. Mistral Voice Agent als
+    # MCP-Connector hinter einem Tunnel). DNS-Rebinding-Schutz aus, weil der Host über den Tunnel
+    # nicht localhost ist; Auth läuft über die Middleware unten (gleiche Regeln wie /api).
+    from .mcp_server import server as mcp_server
+    from mcp.server.transport_security import TransportSecuritySettings
+    mcp_asgi = mcp_server.streamable_http_app(
+        streamable_http_path="/",
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        # Mounts bekommen kein eigenes Lifespan — den Session-Manager des MCP-Servers hier starten.
+        async with mcp_server.session_manager.run():
+            yield
+
     app = FastAPI(
         title="Koprotokoll API",
         description="Lokaler Meeting-Assistent: Bots, Transkripte (Parakeet), Zusammenfassungen, Suche, "
                     "Webhooks und Google-Integration. Authentifizierung: `Authorization: Bearer kp_…` "
-                    "(lokale Anfragen ohne Proxy brauchen keinen Schlüssel).",
+                    "(lokale Anfragen ohne Proxy brauchen keinen Schlüssel). MCP-Endpunkt: `/mcp/`.",
         version="2.0",
+        lifespan=lifespan,
     )
+
+    @app.middleware("http")
+    async def mcp_auth(request: Request, call_next):
+        if request.url.path.startswith("/mcp"):
+            try:
+                auth.require_auth(request)
+            except HTTPException as exc:
+                return JSONResponse({"detail": exc.detail}, status_code=exc.status_code,
+                                    headers=getattr(exc, "headers", None))
+        return await call_next(request)
     app.state.db, app.state.pipeline, app.state.settings, app.state.capture = db, pipeline, s, capture
     app.state.speech_detector = speech_detector
     app.state.capture_request = {}
@@ -697,8 +733,141 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             "asr_model": transcription_info(transcriber, default_mode)["model"],
             "asr": transcription_info(transcriber, default_mode),
             "diarization": diarizer is not None,
+            "jarvis_call": s.jarvis_enabled,
             "llm": llm.status() if isinstance(llm, LLM) else {"available": llm.available(), "model": s.llm_model, "url": s.llm_base_url},
         }
+
+    def call_model() -> LLM:
+        if not s.jarvis_enabled:
+            raise HTTPException(503, "Jarvis ist deaktiviert (KOPROTOKOLL_JARVIS=0).")
+        if not (s.jarvis_voice_id or s.jarvis_ref_audio):
+            raise HTTPException(503, "Für Jarvis ist noch keine Stimme eingerichtet.")
+        if not isinstance(llm, LLM) or not (s.llm_enabled or s.call_answer_cmd):
+            raise HTTPException(503, "Für Jarvis ist noch keine Antwort-Konfiguration eingerichtet.")
+        source = llm.snapshot()
+        if external_llm(source.s.llm_base_url) and not source.s.llm_external_confirmed:
+            raise HTTPException(403, "Bitte bestätige zuerst in Koprotokoll die Übertragung an den Sprachdienst.")
+        return source
+
+    @api.get("/api/jarvis/call", tags=["jarvis"])
+    def jarvis_call_status():
+        """Prüfen, ob auf diesem Server ein Browsergespräch möglich ist."""
+        call_model()
+        return {"ready": True}
+
+    @api.post("/api/jarvis/call", tags=["jarvis"])
+    def jarvis_call(file: UploadFile = File(...), history: str = Form("[]", max_length=24000),
+                    session: str = Form("", max_length=64)):
+        """Eine Wortmeldung beantworten. Die Antwort kommt satzweise als Ereignisstrom."""
+        from .jarvis_call import CALL_HISTORY, MAX_AUDIO_BYTES, call_events, validate_audio
+
+        source = call_model()
+        data = file.file.read(MAX_AUDIO_BYTES + 1)
+        if len(data) > MAX_AUDIO_BYTES:
+            raise HTTPException(413, "Die Aufnahme ist zu groß. Sprich in kürzeren Abschnitten.")
+        try:
+            conversation = CALL_HISTORY.validate_json(history)
+        except ValidationError as exc:
+            raise HTTPException(400, "Ungültiger Gesprächsverlauf.") from exc
+        try:
+            validate_audio(data)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        # Anruf ist deutsch: Parakeet v3 (auto) gab deutsches Gesprochenes teils als Englisch
+        # aus (Mitschnitt 29.11.: „…keinen Zugang zu meinen Repositories“ → „I don't ask the two
+        # bouts to mine repositories“). Deshalb im Auto-Modus Primeline (de) fürs Gespräch;
+        # eine explizit konfigurierte Sprache (KOPROTOKOLL_ASR_LANGUAGE) gewinnt.
+        call_language = "de" if s.asr_language == "auto" else None
+        return StreamingResponse(call_events(data, select_transcriber(call_language), source,
+                                             conversation, session=session.strip()[:64]),
+                                 media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+    @api.get("/api/jarvis/config", tags=["jarvis"])
+    def jarvis_config():
+        """Anruf-Konfiguration ohne Schlüsselmaterial: Stimme, Kontext, Startverzeichnis."""
+        # gleiche Priorität wie build_tts_body: voice_id gewinnt vor ref_audio
+        if s.jarvis_voice_id:
+            voice = {"type": "voice_id", "id": s.jarvis_voice_id}
+        elif s.jarvis_ref_audio:
+            voice = {"type": "ref_audio", "file": s.jarvis_ref_audio}
+        else:
+            voice = {"type": "none"}
+        return {"workdir": s.jarvis_workdir,
+                "context_cmd_set": bool(s.jarvis_context_cmd),
+                "answer_cmd_set": bool(s.call_answer_cmd),
+                "tts_model": s.jarvis_tts_model,
+                "voice": voice}
+
+    @api.post("/api/jarvis/settings", tags=["jarvis"])
+    def jarvis_save_settings(body: JarvisSettingsIn):
+        """Startverzeichnis (workdir) für den Antwort-Harness setzen; bleibt gespeichert."""
+        workdir = (body.workdir or "").strip()
+        if workdir:
+            path = Path(workdir).expanduser()
+            if not path.is_dir():
+                raise HTTPException(400, "Der Pfad existiert nicht oder ist kein Verzeichnis.")
+            workdir = str(path)
+        s.save_jarvis_settings({"workdir": workdir})
+        return {"workdir": s.jarvis_workdir}
+
+    @api.get("/api/jarvis/calls", tags=["jarvis"])
+    def jarvis_calls():
+        """Gespeicherte Anruf-Wortmeldungen (neueste zuerst, max. 50)."""
+        calls_dir = s.data_dir / "jarvis" / "calls"
+        out = []
+        if calls_dir.is_dir():
+            for path in sorted(calls_dir.glob("*.json"), reverse=True)[:50]:
+                try:
+                    record = json.loads(path.read_text())
+                except (OSError, ValueError):
+                    continue
+                out.append({"name": path.name, "ts": record.get("ts"),
+                            "question": record.get("question", ""), "answer": record.get("answer", "")})
+        return {"calls": out}
+
+    @api.get("/api/jarvis/calls/{name}", tags=["jarvis"])
+    def jarvis_call_read(name: str):
+        """Eine gespeicherte Anruf-Wortmeldung komplett lesen."""
+        if not re.fullmatch(r"[0-9A-Za-z-]+\.json", name):
+            raise HTTPException(400, "Ungültiger Name.")
+        path = s.data_dir / "jarvis" / "calls" / name
+        if not path.is_file():
+            raise HTTPException(404, "Nicht gefunden.")
+        return json.loads(path.read_text())
+
+    @api.get("/api/jarvis/review", tags=["jarvis"])
+    def jarvis_review_pending():
+        """Anrufe, die noch kein Review gesehen haben (Auto-Feedback, siehe review-pending.json)."""
+        from . import jarvis_review
+        pending = jarvis_review.load_pending_review(s)
+        return {"count": len(pending), "pending": pending}
+
+    @api.post("/api/jarvis/review", tags=["jarvis"])
+    def jarvis_review_start():
+        """Startet EINEN Review-Auftrag (T3-Thread im Projekt kompass), der alle pending
+        Anrufe aus data/jarvis/calls/ auswertet: wiederkehrende Probleme finden, Verbesserungen
+        für den Voice-Agenten (STT-Bias, Instructions, Tools) vorschlagen und im Kompass
+        (ideen/jarvis-wake-word-pipeline.md) eintragen. Leert danach die Pending-Liste."""
+        from . import jarvis_review
+        pending = jarvis_review.load_pending_review(s)
+        if not pending:
+            raise HTTPException(404, "Keine pending Anrufe vorhanden.")
+        names = ", ".join(e["name"] for e in pending)
+        task = (
+            "Review der Jarvis-Sprachanrufe (Auto-Feedback-Schleife). Lies die Mitschnitte "
+            f"data/jarvis/calls/{names} (JSON mit question/answer/outcome) im Koprotokoll-Repo. "
+            "Finde wiederkehrende Probleme und Verbesserungen für den Voice-Agenten „Jarvis (lokal)“ "
+            "bei Mistral (STT context_bias, Instructions, MCP-Tools im Repo jarvis-bruecke). "
+            "Trage konkrete, begründete Vorschläge in ~/Documents/Dev/kompass/ideen/"
+            "jarvis-wake-word-pipeline.md ein (neuer datierter Abschnitt). Ändere nichts an der "
+            "Agent-Konfig oder am Code selbst — nur Analyse und Vorschläge im Kompass."
+        )
+        # Der Review-Thread läuft über die Anruf-Delegation (Zustand in t3-threads.json).
+        from . import jarvis_t3
+        started = jarvis_t3.delegate(s, [task])
+        jarvis_review.clear_pending_review(s)
+        return started[0] if started else {}
 
     @api.get("/api/jarvis", tags=["jarvis"])
     def jarvis_jobs():
@@ -825,6 +994,7 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
             row = {k: m[k] for k in ("id", "title", "created_at", "duration", "status", "progress", "error")}
             row["preview"] = previews.get(m["id"], "")
             row["target"] = (m.get("meta") or {}).get("target")
+            row["target_repo"] = (m.get("meta") or {}).get("target_repo")
             row["labels"] = (m.get("meta") or {}).get("labels", [])
             out.append(row)
         return out
@@ -958,6 +1128,7 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
                       if audio else None)
         m.pop("audio_path", None)
         m["labels"] = (m.get("meta") or {}).get("labels", [])
+        m["target_repo"] = (m.get("meta") or {}).get("target_repo")
         m["segments"] = db.get_segments(meeting_id)
         m["bookmarks"] = db.list_bookmarks(meeting_id)
         m["talk_time"] = talk_time(m["segments"])
@@ -1054,6 +1225,12 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         if m["status"] not in ("done", "error"):
             raise HTTPException(409, "Die Aufnahme wird noch verarbeitet. Bitte warten.")
         return classify_meeting(db, meeting_id, classifier, _label_set_or_400())
+
+    @api.get("/api/meetings/{meeting_id}/handoff", tags=["classification"])
+    def get_handoff(meeting_id: int):
+        """Übergabe-Text auf Deutsch – inkl. erkanntem Ziel-Repo, wenn ‚aufgabe‘ vergeben ist."""
+        meeting_or_404(meeting_id)
+        return build_handoff(db, meeting_id, _label_set_or_400())
 
     @api.post("/api/meetings/{meeting_id}/single-speaker")
     def single_speaker(meeting_id: int):
@@ -1159,8 +1336,8 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         if save_meeting:
             # Schlank ablegen: Audio nach data/media, Segmente direkt aus der
             # ohnehin berechneten Transkription übernehmen – die Pipeline läuft
-            # nicht erneut (kein zweites Transkribieren, keine Sprechererkennung,
-            # keine Zusammenfassung).
+            # nicht erneut (kein zweites Transkribieren, keine Sprechererkennung).
+            # Zusammenfassung lokal per Heuristik (siehe unten).
             text = " ".join(w.text for w in words).strip()
             meeting_id = db.create_meeting(title_from_transcript(text), Path(file.filename or "aufnahme").stem,
                                            num_speakers,
@@ -1176,6 +1353,14 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
                                    diarization=diarization)
             db.update_meeting(meeting_id, audio_path=str(dst), duration=duration,
                               status="done", progress=1.0, error=None)
+            # Übersicht füllen: lokale Heuristik-Zusammenfassung (kein LLM-Call beim Upload).
+            # Ohne summary zeigt die Übersicht dauerhaft den Platzhalter „erscheint, sobald
+            # die Verarbeitung abgeschlossen ist“ – auch wenn das Meeting längst done ist.
+            from .summarize import summarize
+            stored = db.get_meeting(meeting_id)
+            summary = summarize(db.get_segments(meeting_id), stored["speakers"], None)
+            summary.pop("warning", None)  # „kein Sprachmodell konfiguriert“ stimmt hier nicht
+            db.update_meeting(meeting_id, summary=summary)
             if isinstance(llm, LLM):
                 from . import jarvis
                 jarvis.maybe_run(db, meeting_id, llm, s, s.data_dir / "jarvis")
@@ -1536,6 +1721,74 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
         out.sort(key=lambda x: x["start"])
         return out
 
+    @public.get("/login", include_in_schema=False)
+    def login(request: Request, next: str = "/"):
+        """Setzt den stabilen API-Key als 10-Jahres-Cookie und leitet weiter (01.12.).
+
+        Nur aus Loopback/eigenem Tailnet — sonst könnte ein fremder Link den Key
+        als Cookie setzen. Ein Safari-Lesezeichen auf /login genügt dann auf Mac und
+        iPhone (iCloud-Sync), der Key muss nie eingegeben werden.
+        """
+        if not auth.is_local(request):
+            return HTMLResponse(
+                "<h1>Nicht im eigenen Tailnet</h1>"
+                "<p>Dieses Gerät ist für Koprotokoll nicht als eigenes Gerät erkannt. "
+                "Bitte über die Tailnet-Adresse öffnen: <code>https://mac.taile015c0.ts.net/login</code> "
+                "(Tailscale auf dem iPhone verbunden?)</p>"
+                f"<p style='color:#888'>Client: {request.client.host if request.client else '?'}, "
+                f"X-Forwarded-For: {request.headers.get('x-forwarded-for', '-')}</p>",
+                status_code=403, headers={"Cache-Control": "no-store"})
+        auth.ensure_stable_api_key(db)
+        key = auth.keychain_key()
+        if not key:
+            raise HTTPException(500, "Kein API-Schlüssel im Schlüsselbund.")
+        target = next if next.startswith("/") and not next.startswith("//") else "/"
+        resp = RedirectResponse(target, status_code=303)
+        secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+        resp.set_cookie("koprotokoll_api_key", key, max_age=10 * 365 * 24 * 3600,
+                        path="/", samesite="lax", secure=secure, httponly=True)
+        return resp
+
+    @public.get("/anruf", include_in_schema=False)
+    def anruf_redirect():
+        return RedirectResponse("/anruf.html", status_code=303)
+
+    @public.get("/status", include_in_schema=False)
+    def status_page(request: Request):
+        """Diagnose-Seite fürs iPhone: zeigt, als was der Server das Gerät sieht."""
+        host = request.client.host if request.client else "?"
+        fwd = request.headers.get("x-forwarded-for", "-")
+        trusted = auth.is_local(request)
+        has_cookie = bool(request.cookies.get("koprotokoll_api_key"))
+        # Nur eigenes Tailnet sieht den fertigen Lesezeichen-Link mit Key — nie an Fremde.
+        bookmark = ""
+        if trusted:
+            auth.ensure_stable_api_key(db)
+            key = auth.keychain_key() or ""
+            base = f"{request.url.scheme}://{request.headers.get('host', request.url.netloc)}"
+            bookmark = (f'<li>Lesezeichen (Key in URL, ueberlebt Cookie-Blockade): '
+                        f'<a href="{base}/?key={key}">{base}/?key=kp_…</a> '
+                        f'<code style="word-break:break-all">{base}/?key={key}</code></li>')
+        html = f"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Koprotokoll Status</title><body style="font-family:system-ui;max-width:34em;margin:2em auto;padding:0 1em">
+<h1>Status</h1><ul>
+<li>Client-IP: <code>{host}</code></li>
+<li>X-Forwarded-For: <code>{fwd}</code></li>
+<li>eigenes Gerät (Tailnet/Loopback): <b>{'ja' if trusted else 'NEIN'}</b></li>
+<li>Login-Cookie gesetzt: <b>{'ja' if has_cookie else 'nein'}</b></li>
+{bookmark}
+</ul><p><a href="/login">Login (Cookie setzen)</a> · <a href="/">Hauptseite</a> · <a href="/anruf.html">Jarvis anrufen</a></p>
+<p id="jscheck" style="font-size:13px;color:#888">JS-Check lädt …</p>
+</body>""" + """
+<script>
+(function(){var c=(document.cookie.match(/(?:^|; )koprotokoll_api_key=([^;]*)/)||[])[1]||"";
+var l="";try{l=localStorage.getItem("koprotokoll_api_key")||""}catch(e){l="(blockiert)"}
+document.getElementById("jscheck").textContent=
+"neues app.js geladen: "+(typeof saveKey==="function"?"ja":"NEIN (Cache!)")+
+" · Cookie lesbar: "+(c?"ja":"nein")+" · localStorage-Key: "+(l?l.slice(0,6)+"…":"nein");})();
+</script>"""
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
     @public.get("/", include_in_schema=False)
     @public.get("/index.html", include_in_schema=False)
     def index_html():
@@ -1548,6 +1801,7 @@ def create_app(settings: Settings | None = None, transcriber: Transcriber | None
 
     app.include_router(public)
     app.include_router(api)
+    app.mount("/mcp", mcp_asgi, name="mcp")
     app.mount("/", FreshStaticFiles(directory=STATIC, html=True), name="static")
     return app
 

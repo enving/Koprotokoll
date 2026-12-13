@@ -83,10 +83,22 @@ class Settings:
     jarvis_enabled: bool = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS", "0") != "0")
     jarvis_trigger: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TRIGGER", "jarvis"))
     jarvis_answer_cmd: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_ANSWER_CMD", ""))
+    # Leer erlaubt im Browser die direkte Modellantwort, ohne den Meeting-Hook umzustellen.
+    jarvis_call_answer_cmd: str | None = field(
+        default_factory=lambda: os.environ.get("KOPROTOKOLL_JARVIS_CALL_ANSWER_CMD"))
+    # T3-Delegation im Anruf (30.11.): Aufträge aus der Wortmeldung als eigene T3-Threads starten.
+    jarvis_call_t3: bool = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_CALL_T3", "0") == "1")
+    jarvis_t3_bin: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_T3_BIN", "t3"))
+    # T3-Projekt für delegierte Aufträge; leer = workdir.
+    jarvis_t3_project: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_T3_PROJECT", ""))
     jarvis_context_cmd: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_CONTEXT_CMD", ""))
+    # Startverzeichnis (workdir) für den Antwort-Harness — z. B. ein Repo, in dem Agents starten.
+    jarvis_workdir: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_WORKDIR", ""))
     jarvis_voice_id: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_VOICE_ID", ""))
     jarvis_ref_audio: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_REF_AUDIO", ""))
-    jarvis_tts_model: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TTS_MODEL", "voxtral-mini-tts-latest"))
+    # 3-0 ist das erste Mini-TTS, das voice-Profile (gespeicherte Klonstimmen per voice_id)
+    # annimmt; das alte mini-tts-latest lehnt voice_id mit 400 ab. ref_audio geht bei beiden.
+    jarvis_tts_model: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TTS_MODEL", "voxtral-mini-tts-3-0"))
     # wav statt mp3: Mistral liefert mp3 ohne Xing/ID3-Header — iOS „Sound abspielen“ spielt
     # solche Dateien nicht zuverlässig ab; wav hat immer einen sauberen Header.
     jarvis_tts_format: str = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_TTS_FORMAT", "wav"))
@@ -97,6 +109,14 @@ class Settings:
     # braucht optionales Paket websockets). Default AUS, Fallback ist das HTTP-Streaming.
     jarvis_realtime: bool = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_REALTIME", "0") != "0")
     jarvis_timeout: float = field(default_factory=lambda: float(_env("KOPROTOKOLL_JARVIS_TIMEOUT", "120")))
+    # Sprechercheck im Anruf (30.11.): nur Tristans Stimme darf Anweisungen geben —
+    # Embedding-Kosinus gegen die Referenzstimme (jarvis_ref_audio), darunter wird ignoriert.
+    jarvis_speaker_check: bool = field(default_factory=lambda: _env("KOPROTOKOLL_JARVIS_SPEAKER_CHECK", "1") == "1")
+    jarvis_speaker_threshold: float = field(default_factory=lambda: float(_env("KOPROTOKOLL_JARVIS_SPEAKER_THRESHOLD", "0.35")))
+    # Gesprochenes Lebenszeichen („Einen Moment …“) im Anruf erst, wenn die Antwort länger
+    # dauert als diese Schwelle in Sekunden (30.11.: davor lief der Ack vor JEDER Wortmeldung,
+    # auch vor „Was ist zwei plus zwei?“). 0 = immer sofort wie früher.
+    jarvis_ack_delay: float = field(default_factory=lambda: max(0.0, float(_env("KOPROTOKOLL_JARVIS_ACK_DELAY", "4"))))
 
     # Google-Integration (Kalender + Gmail) – OAuth-Client aus der Google Cloud Console.
     google_client_id: str = field(default_factory=lambda: _env("KOPROTOKOLL_GOOGLE_CLIENT_ID", ""))
@@ -137,6 +157,12 @@ class Settings:
     llm_max_tokens: int | None = None
     llm_reasoning_effort: str | None = None
 
+    @property
+    def call_answer_cmd(self) -> str:
+        if self.jarvis_call_answer_cmd is not None:
+            return self.jarvis_call_answer_cmd
+        return self.jarvis_answer_cmd
+
     def __post_init__(self) -> None:
         path = self.data_dir / "llm-settings.json"
         if path.exists():
@@ -151,6 +177,12 @@ class Settings:
             if saved.get("model") == self.llm_model and saved.get("url") == self.llm_base_url:
                 self.llm_max_tokens = saved.get("max_tokens", self.llm_max_tokens)
                 self.llm_reasoning_effort = saved.get("reasoning_effort", self.llm_reasoning_effort)
+        # Jarvis-Einstellungen aus der Oberfläche (data/jarvis/settings.json); Env gewinnt.
+        jarvis_path = self.data_dir / "jarvis" / "settings.json"
+        if jarvis_path.exists():
+            jarvis_saved = json.loads(jarvis_path.read_text())
+            if "KOPROTOKOLL_JARVIS_WORKDIR" not in os.environ and "workdir" in jarvis_saved:
+                self.jarvis_workdir = jarvis_saved["workdir"] or ""
 
     @staticmethod
     def llm_fields():
@@ -189,6 +221,21 @@ class Settings:
         self.llm_external_confirmed = saved.get("confirmed_url") == self.llm_base_url
         if reset_parameters:
             self.llm_max_tokens = self.llm_reasoning_effort = None
+
+    def save_jarvis_settings(self, values: dict) -> None:
+        """Jarvis-Einstellungen aus der Oberfläche dauerhaft ablegen (0600, env gewinnt)."""
+        jarvis_dir = self.data_dir / "jarvis"
+        jarvis_dir.mkdir(parents=True, exist_ok=True)
+        path = jarvis_dir / "settings.json"
+        saved = json.loads(path.read_text()) if path.exists() else {}
+        saved.update(values)
+        temporary = path.with_suffix(".tmp")
+        temporary.touch(mode=0o600, exist_ok=True)
+        temporary.chmod(0o600)
+        temporary.write_text(json.dumps(saved))
+        temporary.replace(path)
+        if "workdir" in values and "KOPROTOKOLL_JARVIS_WORKDIR" not in os.environ:
+            self.jarvis_workdir = values["workdir"] or ""
 
     def save_llm(self, model: str, max_tokens: int | None, reasoning_effort: str | None) -> None:
         self.save_provider(dict(url=self.llm_base_url, model=model,

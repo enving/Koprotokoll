@@ -63,6 +63,14 @@ SYSTEM_PROMPT = (
     "Pfade. Wenn du etwas nicht weißt, sag es ehrlich."
 )
 
+# Live-Anruf (Telefonat): Die Antwort wird vorgelesen — deshalb reiner Fließtext ohne Markdown.
+SPEAK_PROMPT = (
+    "Du sprichst gerade live mit Tristan am Telefon. Antworte auf Deutsch (Tristans Sprache) "
+    "und spoken-tauglich: nur kurze Sätze, reiner Fließtext, keine Markdown-Formatierung "
+    "(keine **, *, -, #, Klammern, Links), keine Aufzählungen oder Tabellen — nur das, was "
+    "man gut vorlesen kann."
+)
+
 
 def trigger_regex(trigger: str) -> re.Pattern:
     # ASR verschreibt das Triggerwort leicht („Javis“ statt „Jarvis“) — deshalb tolerant:
@@ -104,21 +112,32 @@ def build_user_message(question: str, context: str) -> str:
     return f"Frage: {question}"
 
 
-def command_answer(cmd: str, message: str, timeout: float) -> str:
-    """Lokal konfigurierten Harness ohne Shell aufrufen; Fehler erlauben den LLM-Rückfall."""
+def command_answer(cmd: str, message: str, timeout: float, cwd: str | None = None) -> str:
+    """Lokal konfigurierten Harness ohne Shell aufrufen; Fehler erlauben den LLM-Rückfall.
+
+    cwd ist das Startverzeichnis des Harness (KOPROTOKOLL_JARVIS_WORKDIR), falls gesetzt."""
     if not cmd.strip():
         return ""
     try:
         result = subprocess.run(
             shlex.split(cmd), input=message, capture_output=True, text=True,
             encoding="utf-8", timeout=timeout, check=False,
+            cwd=cwd or None,
         )
+    except subprocess.TimeoutExpired:
+        failure = "Zeitlimit"
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        failure = type(exc).__name__
+    else:
         if result.returncode == 0:
-            return result.stdout.strip()
-    except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
-        pass
+            answer = result.stdout.strip()
+            if answer:
+                return answer
+            failure = "leere Ausgabe"
+        else:
+            failure = f"Exit-Code {result.returncode}"
     # Weder Kommando noch stderr/Exception ausgeben: Sie könnten Schlüssel enthalten.
-    log.warning("jarvis: Antwort-Kommando fehlgeschlagen; verwende Sprachmodell")
+    log.warning("jarvis: Antwort-Kommando fehlgeschlagen (%s)", failure)
     return ""
 
 
@@ -150,14 +169,21 @@ def _ref_audio_b64(settings: Settings) -> str | None:
 
 
 def tts_speech(answer: str, settings: Settings, out_path: Path) -> Path:
-    """Antwort per TTS (audio/speech) als mp3 speichern. Stimme ODER lokales Referenz-Audio."""
+    """Antwort per TTS (audio/speech) speichern. Stimme ODER lokales Referenz-Audio.
+
+    Ohne stream=true antwortet Voxtral als JSON {"audio_data": base64} — unabhängig vom
+    Accept-Header. Das JSON wird dekodiert, sonst landet JSON-Rohtext im Audio-File."""
     body = build_tts_body(answer, settings, _ref_audio_b64(settings))
     req = urllib.request.Request(
         settings.llm_base_url.rstrip("/") + "/audio/speech",
         data=json.dumps(body).encode(), headers=_tts_headers(settings, "audio/mpeg"), method="POST",
     )
     with urllib.request.build_opener(NoRedirect).open(req, timeout=settings.jarvis_timeout) as r:
-        out_path.write_bytes(r.read())
+        data = r.read()
+        ctype = r.headers.get("Content-Type", "")
+    if "json" in ctype.lower() or data[:1] == b"{":
+        data = base64.b64decode(json.loads(data)["audio_data"])
+    out_path.write_bytes(data)
     return out_path
 
 
@@ -329,7 +355,8 @@ def run_meeting(db, meeting_id: int, llm: LLM, settings: Settings, out_dir: Path
     question = question_after(text, settings.jarvis_trigger) if hit else text
     context = build_context(settings.jarvis_context_cmd, settings.jarvis_timeout)
     message = build_user_message(question, context)
-    answer = command_answer(settings.jarvis_answer_cmd, message, settings.jarvis_timeout)
+    answer = command_answer(settings.jarvis_answer_cmd, message, settings.jarvis_timeout,
+                            cwd=settings.jarvis_workdir or None)
     tts_on = bool(settings.jarvis_voice_id or settings.jarvis_ref_audio)
     if not answer and settings.jarvis_stream and tts_on and isinstance(llm, LLM):
         # Streaming: LLM-Antwort chunkweise, Audio wächst mit — erstes Audio nach ~1 s.

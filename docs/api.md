@@ -29,11 +29,11 @@ curl -H "Authorization: Bearer $KEY" -o aufnahme.wav "http://localhost:8000/api/
 |---|---|
 | Meetings | `GET/POST /api/meetings`, `GET/PATCH/DELETE /api/meetings/{id}`, `POST /api/meetings/bulk-delete` (`{"ids": […]}` löscht mehrere auf einmal), `…/audio` (`?download=1` als Datei), `…/export`, `…/summarize`, `…/ask`, `…/bookmarks` |
 | Suche | `GET /api/search?q=` (optional `&label=…` schränkt auf Meetings mit diesem Label ein) |
-| Klassifikation | `GET /api/labels`, `POST /api/meetings/{id}/classify`, `POST /api/meetings/classify-all` |
+| Klassifikation | `GET /api/labels`, `POST /api/meetings/{id}/classify`, `POST /api/meetings/classify-all`, `GET /api/meetings/{id}/handoff` |
 | Bots | `POST/GET /api/bots`, `GET/DELETE /api/bots/{id}` |
 | Webhooks | `GET/POST /api/webhooks`, `DELETE /api/webhooks/{id}`, `POST /api/webhooks/{id}/test` |
 | Transkription (OpenAI-kompatibel) | `POST /v1/audio/transcriptions` |
-| Assistent-Hook („Jarvis“) | `GET /api/jarvis`, `GET /api/jarvis/latest`, `POST /api/jarvis/run/{id}`, `GET /api/jarvis/audio/latest`, `GET /api/jarvis/audio/{id}`, `GET /api/jarvis/stream/{id}` (SSE) |
+| Assistent-Hook („Jarvis“) | `GET /api/jarvis`, `GET /api/jarvis/latest`, `POST /api/jarvis/run/{id}`, `GET /api/jarvis/audio/latest`, `GET /api/jarvis/audio/{id}`, `GET /api/jarvis/stream/{id}` (SSE), `GET/POST /api/jarvis/call`, `GET /api/jarvis/config`, `POST /api/jarvis/settings`, `GET /api/jarvis/calls`, `GET /api/jarvis/calls/{name}` (Browser-Anruf), `GET/POST /api/jarvis/review` (Auto-Feedback nach Anrufen; Arbeitsaufträge externer Agenten liegen seit 03.12. im Dienst jarvis-bruecke, siehe [jarvis-voice-agent.md](jarvis-voice-agent.md)) |
 | Schlüssel | `GET/POST /api/keys`, `DELETE /api/keys/{id}`, `GET /api/tokens` (Schlüssel prüfen) |
 | Google | `GET/DELETE /api/integrations/google`, `PUT …/client`, `GET …/connect`, `PATCH …/settings`, `POST …/sync` |
 | Kalender-Quellen | `GET/POST /api/calendars`, `GET /api/calendars/presets`, `PATCH/DELETE /api/calendars/{id}`, `GET/POST /api/calendars/{id}/test`, `POST /api/calendars/sync` |
@@ -137,6 +137,17 @@ unverändert).
 - Backfill ist **additiv**: bestehende Labels, Titel und Notizen bleiben erhalten, neue
   Labels werden ergänzt. Das Klassifikations-Protokoll (Engine, Zeitpunkt, Schwelle,
   Scores) landet in `meta.classification`.
+- `GET /api/meetings/{id}/handoff` liefert einen **Übergabe-Text auf Deutsch** (`markdown`)
+  mit Labels, erkanntem Ziel-Repo (`target_repo`, z. B. `enving/Koprotokoll`) und
+  Transkript-Auszug – zur Weitergabe an ein anderes Repo oder einen Agenten.
+- Bei Label `aufgabe` wird das angesprochene Repository automatisch erkannt
+  (`owner/repo`-Nennung oder bekannter Ko-Repo-Name wie „kodiktat“) und in
+  `meta.target_repo` gespeichert; in Listen- und Detailantworten als `target_repo`.
+- **Klassifikator:** Liegt unter `<Datenordner>/models/classifier` ein ONNX-Modell
+  (`python scripts/download_models.py --classifier` lädt multilingual-e5-small, quantized, CPU),
+  arbeitet die Pipeline mit `LocalModelClassifier` (Embeddings per ONNX Runtime +
+  Few-shot-Head aus den Label-Beispielen, Engine `onnx-embedding+few-shot`, nur numpy/onnxruntime,
+  keine Cloud). Ohne Modell fällt sie auf die Keyword-Heuristik zurück.
 - Neue Meetings werden nach Abschluss der Pipeline automatisch klassifiziert; Webhooks
   (`meeting.completed`) liefern `labels` im Payload.
 
@@ -438,7 +449,7 @@ Transkript ein Triggerwort enthält (default `jarvis`, auch `hey jarvis`), wird 
 nach dem Triggerwort an das konfigurierte Sprachmodell geschickt und das Ergebnis unter
 `data/jarvis/<meeting_id>.json` abgelegt (plus `meta.jarvis` am Meeting). Mit
 `KOPROTOKOLL_JARVIS_VOICE_ID` wird die Antwort zusätzlich per TTS (`/audio/speech`,
-Modell `KOPROTOKOLL_JARVIS_TTS_MODEL`, default `voxtral-mini-tts-latest`) als
+Modell `KOPROTOKOLL_JARVIS_TTS_MODEL`, default `voxtral-mini-tts-3-0`) als
 `data/jarvis/<meeting_id>.mp3` gerendert.
 
 Umgebungsvariablen: `KOPROTOKOLL_JARVIS` (0/1), `KOPROTOKOLL_JARVIS_TRIGGER`,
@@ -446,7 +457,7 @@ Umgebungsvariablen: `KOPROTOKOLL_JARVIS` (0/1), `KOPROTOKOLL_JARVIS_TRIGGER`,
 Wissensgraph-CLI; Ausgabe landet im Prompt), `KOPROTOKOLL_JARVIS_VOICE_ID` (gespeicherte
 geklonte Stimme), `KOPROTOKOLL_JARVIS_REF_AUDIO` (lokaler Pfad zu einem Referenz-WAV;
 Voice-Cloning on the fly, Datei wird nie committet), `KOPROTOKOLL_JARVIS_TTS_MODEL`
-(default `voxtral-mini-tts-latest`), `KOPROTOKOLL_JARVIS_TIMEOUT`. TTS braucht eins von
+(default `voxtral-mini-tts-3-0`), `KOPROTOKOLL_JARVIS_TIMEOUT`. TTS braucht eins von
 beiden: `voice` oder `ref_audio`.
 
 Realtime-Streaming (beide Schalter **default aus** — kein Cloud-Zwang per Default):
@@ -515,6 +526,93 @@ HTTP-Streaming) und abschließend `done` (mit dem kompletten Job: `answer`, `aud
 Verbinden schon fertig, kommt sofort ein `done`-Event mit dem gespeicherten Ergebnis.
 Beispiel-Client: `curl -N -H "Authorization: Bearer $KEY"
 http://localhost:8000/api/jarvis/stream/93`.
+
+**Anruf im Browser** (`GET/POST /api/jarvis/call`): Die Seite `/anruf.html` ist ein
+Sprachgespräch ohne neue Meetings. Der Browser erkennt die Sprechpausen, schickt jede
+Wortmeldung als kurzes Mono-WAV (16 Bit, bis 30 s) an `POST /api/jarvis/call`
+(Formularfelder: `file`, `history` als JSON mit den letzten Wortmeldungen
+`[{"question": "…", "answer": "…"}]`, maximal 6) und spielt die Antwort satzweise ab,
+während sie entsteht. Der Startklick gibt das Audioelement für das Gespräch frei.
+Beim Dazwischenreden stoppt der Browser den laufenden Ton und
+verwirft gepufferte Sätze dieser Antwort. Die Antwort kommt als SSE-Ereignisstrom mit
+`question` (erkannte Frage, Feld `text`), `ack` (kurze Empfangsbestätigung, Feld `text` — erst,
+wenn die Antwort länger dauert als `KOPROTOKOLL_JARVIS_ACK_DELAY` Sekunden, Default 4; 0 = immer
+sofort), `text` (Antwortsatz,
+Feld `text`), `audio` (WAV des Satzes, base64, Feld `b64`), `warning` (TTS gerade nicht
+erreichbar — Text bleibt lesbar), `error` (deutsche Meldung ohne Details) und `done`.
+**Transkription:** Der Anruf erzwingt Deutsch (`de`/Primeline), wenn `KOPROTOKOLL_ASR_LANGUAGE=auto`
+— Parakeet v3 transkribierte im Auto-Modus deutsches Gesprochenes teils als Englisch
+(belegter Mitschnitt 29.11.). Eine explizit konfigurierte Sprache gewinnt.
+`GET /api/jarvis/call` prüft vorab die Bereitschaft: `{"ready": true}` oder 503/403 mit
+dem Grund (Jarvis aus, keine Stimme eingerichtet, externe Übertragung nicht bestätigt).
+Voraussetzungen wie beim Assistent-Hook: `KOPROTOKOLL_JARVIS=1`, Stimme
+(`KOPROTOKOLL_JARVIS_VOICE_ID` oder `KOPROTOKOLL_JARVIS_REF_AUDIO`) und Antwort-Konfiguration
+(LLM oder Antwort-Kommando). `KOPROTOKOLL_JARVIS_CALL_ANSWER_CMD` setzt das Kommando
+für den Browseranruf. Ist die Variable leer, antwortet das konfigurierte Sprachmodell
+direkt. Fehlt die Variable, gilt auch im Anruf `KOPROTOKOLL_JARVIS_ANSWER_CMD`.
+Der API-Schlüssel wird einmalig in der Seite
+abgelegt (Browser-Speicher, gleicher Ablageort wie die Haupt-Oberfläche). Nach erfolgreicher
+Schlüsselprüfung und beim Öffnen der Einstellungen lädt die Anrufseite den gespeicherten Pfad.
+
+**Kontext und Startverzeichnis im Anruf.** Im direkten Modellbetrieb entscheidet Jarvis anhand
+der aktuellen Wortmeldung und des Gesprächsverlaufs, ob er den konfigurierten Wissensstand
+(`KOPROTOKOLL_JARVIS_CONTEXT_CMD`) braucht. Bei aktivierter T3-Delegation ordnet dasselbe Modell
+auch Arbeitsaufträge ein. Vor dem Start prüft ein zweiter Modellaufruf, ob die Person die
+Handlung beauftragt hat und der Gegenstand aus dem Gespräch hervorgeht. Eine kurze Gesprächsantwort kann es im selben Aufruf liefern. Bei unklarem Bezug kann Jarvis eine Rückfrage stellen. Eine gesprochene
+Übergabebestätigung setzt eine von T3 zurückgegebene Thread-ID voraus. Wer nur ein lokales
+Antwortkommando verwendet, erhält weiterhin den konfigurierten Kontext.
+Wenn der Modellstream ohne Text endet, versucht Jarvis die Textgenerierung einmal erneut.
+Ein konfiguriertes Arbeitskommando läuft pro Wortmeldung höchstens einmal.
+Das Startverzeichnis (`KOPROTOKOLL_JARVIS_WORKDIR`) gilt für das lokale Antwort-Kommando.
+Die Anrufseite speichert es unter „Einstellungen“ in `data/jarvis/settings.json`.
+Die Umgebungsvariable hat Vorrang. Das Kommando braucht eigene Werkzeuge und Berechtigungen
+für Arbeiten an Repos und für das Weiterleiten an andere Threads.
+Springt bei einem Ausfall das Sprachmodell ein, meldet Jarvis den Wechsel im Gespräch.
+Das Serverlog nennt den Fehlertyp, das Zeitlimit oder den Rückgabecode des Kommandos.
+Vor dem Vorlesen entfernt Jarvis Markdown. Der Browser wartet 1,5 Sekunden auf das Sprechende,
+damit Denkpausen eine Wortmeldung nicht abschneiden (30.11. von 2,2 s verkürzt; Messwert offen:
+Abschneide-Rate vs. Wartezeit). Das gesprochene Lebenszeichen (`ack`) wird erst nach
+`KOPROTOKOLL_JARVIS_ACK_DELAY` Sekunden (Default 4) nachgereicht, wenn bis dahin kein
+Antwortsatz kam.
+
+**Gesprächsmitschnitt.** Jarvis speichert die Wortmeldung nach der Spracherkennung unter
+`data/jarvis/calls/`. Das Feld `answer` bleibt leer, bis ein vollständiger Antworttext vorliegt.
+Mit `GET /api/jarvis/calls` lassen sich die letzten 50 Einträge abrufen. `GET /api/jarvis/calls/{name}`
+liefert einen Eintrag mit `question`, `answer` und `ts`. Für den serverseitigen Gesprächsverlauf
+zählen nur Einträge mit derselben nichtleeren `session`. Ältere Clients können ihren bisherigen
+Verlauf im Feld `history` mitsenden. Neuere Mitschnitte vermerken unter `route` den Antwortweg
+(`answer`, `short_reply`, `clarify` oder `delegate`). Bei normalen Antworten gibt `knowledge_context` an,
+ob der Wissensabruf Text beigesteuert hat. Ein endgültig leerer Antwortstrom erhält
+`outcome: "empty_answer"`. Die Konfiguration steht unter
+`GET /api/jarvis/config`. Das Startverzeichnis setzt `POST /api/jarvis/settings`
+mit `{"workdir": "/pfad/zum/repo"}`.
+
+**Externe Voice-Agenten.** Die Weitergabe von Arbeitsaufträgen an T3-Threads und Vibe-Läufe
+(`POST /api/jarvis/task` usw.) ist am 03.12.2026 in den eigenen Dienst „jarvis-bruecke“ umgezogen;
+siehe [jarvis-voice-agent.md](jarvis-voice-agent.md). In Koprotokoll bleiben die Anruf-Endpunkte
+und `GET`/`POST /api/jarvis/review`.
+
+**Stimme:** Ist `KOPROTOKOLL_JARVIS_REF_AUDIO` gesetzt, wird diese Datei per Voice-Cloning
+(Voxtral, Modell `KOPROTOKOLL_JARVIS_TTS_MODEL`) als Stimme verwendet — die Stimme ist also
+*die Stimme aus der Referenzdatei*, nicht eine eingebaute Mistral-Stimme. Ohne ref_audio
+klingt `KOPROTOKOLL_JARVIS_VOICE_ID` (voreingestellte Stimme). Eigene Stimme: eine WAV mit
+eigener Sprache als ref_audio eintragen (z. B. `data/anfang-16-verstaerkt.wav`) und im
+Datenordner lassen — Ablage in `/tmp` überlebt keinen Neustart. Endpunkt ist
+`POST {llm_base_url}/audio/speech` (bei Mistral TTS-Modelle `voxtral-mini-tts-3-0`/`-3`;
+`voxtral-mini-tts-latest` kann keine voice-Profile, nur ref_audio). Gespeicherte Klonstimmen
+listing: `GET {llm_base_url}/audio/voices` (Stimme per `id`, nicht per Name).
+**Audio-Kette fürs Telefon:** Voxtral liefert ~-26 LUFS — zu leise für Telefonlautsprecher.
+Jeder Antwortsatz wird serverseitig per ffmpeg auf -14 LUFS normalisiert (highpass 100 Hz,
+Limiter), im Browser läuft die Wiedergabe über ein Audio-Element (iOS Safari; decodeAudioData
+lieferte dort „Load failed“). **Spoken-Style:** Im Anruf bekommen sowohl der LLM-System-Prompt
+als auch die Harness-Nachricht (stdin) den Hinweis, live am Telefon zu sprechen — kurze Sätze,
+reiner Fließtext, kein Markdown; die Anzeige bereinigt Markdown clientseitig zusätzlich.
+
+Start vom iPhone: `python scripts/create_iphone_call_shortcut.py --call-url
+https://<mac>.ts.net:8444/anruf.html --output Jarvis-anrufen.shortcut` — der Kurzbefehl
+öffnet nur die Anrufseite (keine Zugangsdaten in der Datei). In die Kurzbefehle-App
+importiert, synchronisiert er über iCloud auf das iPhone. Im Kurzbefehl läuft nichts
+empfindlich: Sprechen, Sprachausgabe und Unterbrechen macht die Seite selbst.
 
 Rückweg aufs iPhone: `python scripts/create_iphone_play_shortcut.py --endpoint
 https://<mac>.ts.net:8444/api/jarvis/audio/latest --output Jarvis-Antwort-abspielen.shortcut`

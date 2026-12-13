@@ -4,6 +4,9 @@ Spricht die REST-API eines laufenden Koprotokoll-Servers an:
 ``KOPROTOKOLL_URL`` (Standard http://127.0.0.1:8000) und optional ``KOPROTOKOLL_API_KEY``.
 
 Beispiel (Claude Code):  claude mcp add koprotokoll -- python -m koprotokoll mcp
+
+Persönliche Arbeitsaufträge (Jarvis: T3-Threads, Vibe-Läufe) liegen seit dem 03.12.2026 im
+eigenen Dienst „jarvis-bruecke“ mit eigenem MCP-Endpunkt — nicht mehr hier.
 """
 
 from __future__ import annotations
@@ -76,5 +79,30 @@ def send_bot(meeting_url: str, title: str = "") -> dict:
     return _call("POST", "/api/bots", {"meeting_url": meeting_url, "title": title or None})
 
 
-def main() -> None:
-    server.run("stdio")
+def main(http: bool = False, port: int = 8001) -> None:
+    if not http:
+        server.run("stdio")
+        return
+    # Streamable-HTTP als eigener Prozess; in der Haupt-App wird `server` direkt unter /mcp/
+    # gemountet (app.py). Nur Loopback; ein Tunnel reicht Anfragen mit X-Forwarded-For weiter.
+    # Auth: KOPROTOKOLL_MCP_KEY als Bearer — ohne gesetzte Variable nur lokaler Zugriff.
+    import uvicorn
+    from starlette.middleware.base import BaseHTTPMiddleware
+    from starlette.responses import JSONResponse
+
+    want = os.environ.get("KOPROTOKOLL_MCP_KEY", "")
+
+    class BearerAuth(BaseHTTPMiddleware):
+        async def dispatch(self, request, call_next):
+            # Authorization UND X-API-Key akzeptieren — Cloudflare-Quick-Tunnels (trycloudflare.com)
+            # lehnen Requests mit Authorization-Header ab (421), daher X-API-Key als Alternative.
+            got = (request.headers.get("authorization") == f"Bearer {want}"
+                   or request.headers.get("x-api-key") == want)
+            if want and not got:
+                return JSONResponse({"detail": "Token erforderlich (Authorization: Bearer … oder X-API-Key)"},
+                                    status_code=401)
+            return await call_next(request)
+
+    app = server.streamable_http_app()
+    app.add_middleware(BearerAuth)
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")

@@ -61,16 +61,64 @@ function speakerName(spk) {
 
 // API-Schlüssel nur nötig, wenn die Oberfläche von einem anderen Rechner aus genutzt wird.
 const KEY_STORE = "koprotokoll_api_key";
-function apiKey() { try { return localStorage.getItem(KEY_STORE) || ""; } catch { return ""; } }
+const KEY_COOKIE = "koprotokoll_api_key";
+const COOKIE_MAX_AGE = 10 * 365 * 24 * 3600; // 10 Jahre: iOS Safari loescht localStorage nach 7 Tagen, First-Party-Cookies nicht
+function readCookie(name) {
+  const m = document.cookie.match(new RegExp("(?:^|; )" + name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "=([^;]*)"));
+  return m ? decodeURIComponent(m[1]) : "";
+}
+function saveKey(value) {
+  try { localStorage.setItem(KEY_STORE, value); } catch { /* ignore */ }
+  document.cookie = `${KEY_COOKIE}=${encodeURIComponent(value)}; max-age=${COOKIE_MAX_AGE}; path=/; samesite=lax`;
+}
+function apiKey() {
+  const c = readCookie(KEY_COOKIE);
+  if (c) return c;
+  try { return localStorage.getItem(KEY_STORE) || ""; } catch { return ""; }
+}
 function withKey(url) { const k = apiKey(); return k ? `${url}${url.includes("?") ? "&" : "?"}key=${encodeURIComponent(k)}` : url; }
+
+function askKeyInline() {
+  // iOS Safari blockiert prompt() ohne User-Geste — deshalb Inline-Maske statt prompt().
+  if (document.getElementById("login-overlay")) return;
+  const ov = document.createElement("div");
+  ov.id = "login-overlay";
+  ov.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;z-index:99";
+  ov.innerHTML = `<form id="login-form" style="background:var(--panel,#fff);padding:20px;border-radius:12px;display:flex;flex-direction:column;gap:10px;max-width:320px;width:90%">
+    <b>API-Schlüssel nötig</b>
+    <span style="font-size:13px;color:var(--muted,#666)">Dieser Server verlangt einen Schlüssel (kp_…). Er wird als Cookie auf diesem Gerät gespeichert.</span>
+    <input id="login-input" type="password" placeholder="kp_…" autocomplete="off" autocapitalize="off" spellcheck="false" style="padding:8px">
+    <button class="primary" type="submit" style="padding:10px">Speichern</button>
+    <span style="font-size:12px;color:var(--muted,#666)">Tipp: Lesezeichen <code>/login</code> auf diesem Gerät einmal öffnen — dann entfällt die Eingabe.</span>
+  </form>`;
+  document.body.appendChild(ov);
+  ov.querySelector("#login-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const v = ov.querySelector("#login-input").value.trim();
+    if (!v) return;
+    saveKey(v);
+    if (!readCookie(KEY_COOKIE)) {
+      // Safari blockiert Cookies: Key in der URL als Lesezeichen ist der robuste Fallback.
+      const url = `${location.origin}${location.pathname}?key=${encodeURIComponent(v)}`;
+      ov.querySelector("#login-form").innerHTML =
+        `<b>Cookie wurde blockiert.</b><span style="font-size:13px">Speichere stattdessen dieses Lesezeichen:</span>` +
+        `<code style="word-break:break-all;font-size:12px">${url}</code>` +
+        `<span style="font-size:12px;color:var(--muted,#666)">Safari → Teilen → Zum Home-Bildschirm / Lesezeichen</span>`;
+      return;
+    }
+    ov.remove();
+    location.reload();
+  });
+  ov.querySelector("#login-input").focus();
+}
 
 async function api(path, opts = {}, retry = true) {
   const headers = { ...(opts.headers || {}) };
   if (apiKey()) headers.Authorization = `Bearer ${apiKey()}`;
   const res = await fetch(path, { ...opts, headers });
   if (res.status === 401 && retry) {
-    const k = prompt("Dieser Server verlangt einen API-Schlüssel (kp_…):");
-    if (k) { try { localStorage.setItem(KEY_STORE, k.trim()); } catch { /* ignore */ } return api(path, opts, false); }
+    askKeyInline();
+    throw new Error("API-Schlüssel erforderlich");
   }
   if (!res.ok) {
     let msg = res.statusText;
@@ -1136,8 +1184,10 @@ async function endCaptureView(status) {
   cleanupRecording();
   await loadMeetings();
   if (meetingId) {
-    $("#dlg-record").close();
+    // Erst das Meeting öffnen (setzt den Hash), dann den Dialog schließen –
+    // so kann ein reload dazwischen nicht auf der Listenansicht landen.
     await openMeeting(meetingId);
+    $("#dlg-record").close();
   } else if (status.error) {
     $("#rec-silence-status").textContent = status.error;
   }
@@ -1388,6 +1438,26 @@ $("#bot-form").addEventListener("submit", async (e) => {
 });
 
 // ---------------------------------------------------------- Integrationen
+// Aktives Klassifikations-Label-Set (JSON) – die Klassifikation selbst läuft lokal (#61).
+async function renderLabels() {
+  const box = $("#labels-box");
+  try {
+    const ls = await api("/api/labels");
+    box.replaceChildren(
+      h("p", { class: "muted small" },
+        `Aktives Label-Set: ${ls.source === "standard" ? "Standard (eingebaut)" : ls.source} · Schwelle ${Math.round(ls.threshold * 100)} %`),
+      h("div", { class: "chips" }, ls.labels.map((l) => h("span", {
+        class: "chip",
+        title: [l.description, l.examples?.length ? `Beispiele: ${l.examples.join("; ")}` : null].filter(Boolean).join(" – "),
+      }, l.name))),
+      h("p", { class: "muted small" },
+        "Eigenes Set: labels.json im Datenordner oder Pfad in KOPROTOKOLL_LABELS_FILE. Schema und Anleitung: docs/einrichtung.md („Eigene Klassifikation“); Beispiel: labels.example.json im Repo."));
+  } catch (err) {
+    box.replaceChildren(h("p", { role: "alert" }, err.message),
+      h("button", { onclick: renderLabels }, "Erneut laden"));
+  }
+}
+
 async function openIntegrations() {
   showView("integrations");
   // pushState statt replaceState: Die Zurück-Taste des Browsers führt zurück (route() bei hashchange).
@@ -1396,7 +1466,7 @@ async function openIntegrations() {
   const err = params.get("google_error") || params.get("microsoft_error");
   if (err) alert(`Anmeldung abgebrochen: ${err}`);
   renderBots();
-  await Promise.all([renderGoogle(), renderMicrosoft(), renderEmail(), renderSources(), renderKeys(), renderHooks()]);
+  await Promise.all([renderGoogle(), renderMicrosoft(), renderEmail(), renderLabels(), renderSources(), renderKeys(), renderHooks()]);
 }
 
 async function renderEmail() {

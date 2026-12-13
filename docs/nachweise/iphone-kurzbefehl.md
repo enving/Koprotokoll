@@ -29,7 +29,8 @@ Der persönliche Schlüssel und die personalisierte signierte Datei liegen nur i
 ignorierten lokalen Daten. Die API-Adresse im Generator-Aufruf ist frei wählbar;
 Beispiel und Einrichtung stehen in [API-Dokumentation](../api.md#iphone-kurzbefehl-auf-dem-mac-diktieren).
 
-Noch offen: reale iPhone-Aufnahme, Netzberechtigungen auf dem iPhone und Einfügen
-im mobilen T3-Eingabefeld durch den Nutzer. Import und HTTPS-Probe allein belegen
-diesen gesamten Ablauf nicht. Mac und Koprotokoll müssen laufen, das iPhone muss
-das private Netz erreichen. Die Standard-T3-Mikrofontaste bleibt unverändert.
+Der Nutzer bestätigt am 20.11.2026, dass der reale iPhone-Ablauf funktioniert.
+Das ergänzt die technischen Proben um eine Nutzerrückmeldung; eine allgemeine
+Geräte- oder Netzprüfung wurde daraus nicht abgeleitet. Mac und Koprotokoll
+müssen laufen, das iPhone muss das private Netz erreichen. Die
+Standard-T3-Mikrofontaste bleibt unverändert.

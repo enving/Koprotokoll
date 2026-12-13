@@ -84,6 +84,12 @@ def test_build_user_message():
     assert jarvis.build_user_message("Frage?", "") == "Frage: Frage?"
 
 
+def test_command_answer_startverzeichnis(tmp_path):
+    from pathlib import Path
+    assert jarvis.command_answer("pwd", "frage", 5, cwd=str(tmp_path)) == str(Path(tmp_path).resolve())
+    assert jarvis.command_answer("pwd", "frage", 5) != str(Path(tmp_path).resolve())
+
+
 def test_run_meeting_kein_trigger(tmp_path):
     s = make_settings(tmp_path, KOPROTOKOLL_JARVIS="1")
     db = FakeDB([{"text": "Hallo Welt"}])
@@ -226,6 +232,32 @@ def test_tts_speech_stream_append_und_on_chunk(monkeypatch, tmp_path):
     jarvis.tts_speech_stream("zwei", s, out, append=True, on_chunk=seen.append)
     assert out.read_bytes() == b"AAACCC"  # append hängt an die wachsende Datei (kein wb)
     assert seen == [b"AAA", b"CCC"]
+
+
+def test_tts_speech_json_antwort_wird_dekodiert(monkeypatch, tmp_path):
+    """Ohne stream=true antwortet Voxtral als JSON {"audio_data": base64} (egal welcher
+    Accept-Header) — das muss dekodiert werden, sonst landet JSON-Rohtext im Audio-File."""
+    import urllib.request
+    s = make_settings(tmp_path, KOPROTOKOLL_JARVIS_VOICE_ID="v123")
+    payload = json.dumps({"audio_data": base64.b64encode(b"RIFF-test").decode()}).encode()
+
+    class _Resp:
+        headers = {"Content-Type": "application/json"}
+        def read(self):
+            return payload
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    class _Opener:
+        def open(self, req, timeout=None):
+            return _Resp()
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a, **k: _Opener())
+    out = tmp_path / "a.wav"
+    jarvis.tts_speech("hallo", s, out)
+    assert out.read_bytes() == b"RIFF-test"
 
 
 def test_realtime_tts_fake_ws(monkeypatch, tmp_path):
